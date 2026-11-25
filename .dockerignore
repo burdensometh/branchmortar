@@ -1,0 +1,7 @@
+target
+var
+.git
+.author-probes
+.verification-source.sha256
+checksums.log
+**/__pycache__

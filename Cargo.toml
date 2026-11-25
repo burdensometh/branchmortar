@@ -1,0 +1,10 @@
+[package]
+name = "branchmortar"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.91"
+license = "MIT"
+description = "A local version store with sealed bases and recoverable branch merges"
+
+[profile.release]
+strip = true
