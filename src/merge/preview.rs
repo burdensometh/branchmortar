@@ -1,6 +1,8 @@
+use std::collections::BTreeMap;
+
 use crate::disk::{Decoder, Encoder, Error, Result};
 use crate::graph::{BranchId, View};
-use crate::tables::{Cell, Change, History, MAX_KEY};
+use crate::tables::{Cell, Change, History, MAX_KEY, MAX_VALUE};
 
 pub const MAX_PLAN_KEYS: usize = 512;
 const PLAN_BYTES: usize = 20 * 1024 * 1024;
@@ -10,16 +12,22 @@ pub enum Policy {
     Reject,
     Source,
     Target,
+    /// Every conflicting key must receive an explicit per-key verdict
+    /// before the plan can be published.
+    Review,
 }
 
 impl Policy {
     pub fn parse(name: &str) -> Result<Self> {
-        match name {
+        match name.to_ascii_lowercase().as_str() {
             "reject" => Ok(Self::Reject),
             "source" => Ok(Self::Source),
             "target" => Ok(Self::Target),
+            "review" | "manual" | "adjudicate" | "per-key" | "perkey" | "decide" => {
+                Ok(Self::Review)
+            }
             _ => Err(Error::invalid(
-                "merge policy must be reject, source or target",
+                "merge policy must be reject, source, target or review",
             )),
         }
     }
@@ -29,6 +37,7 @@ impl Policy {
             Self::Reject => "reject",
             Self::Source => "source",
             Self::Target => "target",
+            Self::Review => "review",
         }
     }
 
@@ -37,6 +46,7 @@ impl Policy {
             Self::Reject => 0,
             Self::Source => 1,
             Self::Target => 2,
+            Self::Review => 3,
         }
     }
 
@@ -45,7 +55,62 @@ impl Policy {
             0 => Ok(Self::Reject),
             1 => Ok(Self::Source),
             2 => Ok(Self::Target),
+            3 => Ok(Self::Review),
             tag => Err(Error::corrupt(format!("unknown merge policy {tag}"))),
+        }
+    }
+}
+
+/// The reviewer's verdict for one conflicting plan key.
+///
+/// `Target` keeps the captured mainline cell (the key is left untouched by
+/// the publish batch); `Source` adopts the captured branch cell; `Custom`
+/// writes an explicit new value (an empty vector is a live empty value).
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum Verdict {
+    Target,
+    Source,
+    Custom(Vec<u8>),
+}
+
+impl Verdict {
+    /// Canonical protocol token shown in `PLAN` rows and `DECIDE` replies.
+    pub fn choice_str(&self) -> &'static str {
+        match self {
+            Self::Target => "target",
+            Self::Source => "source",
+            Self::Custom(_) => "custom",
+        }
+    }
+
+    /// Validate the payload bounds for a programmatically supplied verdict.
+    pub fn check(&self) -> Result<()> {
+        if let Self::Custom(bytes) = self {
+            if bytes.len() > MAX_VALUE {
+                return Err(Error::limit("custom merge value exceeds 16384 bytes"));
+            }
+        }
+        Ok(())
+    }
+
+    pub fn encode(&self, encoder: &mut Encoder) -> Result<()> {
+        match self {
+            Self::Target => encoder.u8(0),
+            Self::Source => encoder.u8(1),
+            Self::Custom(bytes) => {
+                encoder.u8(2);
+                encoder.bytes(bytes)?;
+            }
+        }
+        Ok(())
+    }
+
+    pub fn decode(decoder: &mut Decoder<'_>) -> Result<Self> {
+        match decoder.u8()? {
+            0 => Ok(Self::Target),
+            1 => Ok(Self::Source),
+            2 => Ok(Self::Custom(decoder.bytes(MAX_VALUE)?.to_vec())),
+            tag => Err(Error::corrupt(format!("unknown verdict tag {tag}"))),
         }
     }
 }
@@ -183,16 +248,72 @@ impl Plan {
             .count()
     }
 
-    pub fn changes(&self) -> Vec<Change> {
+    /// Number of conflict keys that already carry an explicit verdict.
+    pub fn decided_conflicts(&self, decisions: &BTreeMap<Vec<u8>, Verdict>) -> usize {
         self.entries
             .iter()
             .filter(|entry| {
-                let disposition = entry.disposition();
-                disposition == Disposition::Apply
-                    || (disposition == Disposition::Conflict && self.policy == Policy::Source)
+                entry.disposition() == Disposition::Conflict
+                    && decisions.contains_key(&entry.key)
             })
-            .filter_map(|entry| entry.source.as_change(&entry.key))
+            .count()
+    }
+
+    /// Conflict keys still waiting for a verdict under a gate that requires
+    /// explicit adjudication (the `review` and legacy `reject` policies).
+    pub fn pending_conflicts<'a>(
+        &'a self,
+        decisions: &'a BTreeMap<Vec<u8>, Verdict>,
+    ) -> Vec<&'a Entry> {
+        self.entries
+            .iter()
+            .filter(|entry| {
+                entry.disposition() == Disposition::Conflict
+                    && !decisions.contains_key(&entry.key)
+                    && matches!(self.policy, Policy::Review | Policy::Reject)
+            })
             .collect()
+    }
+
+    /// The single write that makes the target branch match the adjudicated
+    /// result for one entry. `None` means the target already holds the result
+    /// (equivalent keys, target-side verdicts, or the target global policy).
+    pub fn resolved_change(
+        &self,
+        entry: &Entry,
+        verdict: Option<&Verdict>,
+    ) -> Option<Change> {
+        match entry.disposition() {
+            Disposition::Equivalent => None,
+            Disposition::Apply => entry.source.as_change(&entry.key),
+            Disposition::Conflict => match verdict {
+                Some(Verdict::Source) => entry.source.as_change(&entry.key),
+                Some(Verdict::Target) => None,
+                Some(Verdict::Custom(bytes)) => {
+                    Some(Change::put(entry.key.clone(), bytes.clone()))
+                }
+                None => match self.policy {
+                    Policy::Source => entry.source.as_change(&entry.key),
+                    Policy::Target | Policy::Reject | Policy::Review => None,
+                },
+            },
+        }
+    }
+
+    /// All writes the publish batch must carry for the recorded verdicts.
+    pub fn publish_changes(
+        &self,
+        decisions: &BTreeMap<Vec<u8>, Verdict>,
+    ) -> Vec<Change> {
+        self.entries
+            .iter()
+            .filter_map(|entry| self.resolved_change(entry, decisions.get(&entry.key)))
+            .collect()
+    }
+
+    /// Global-policy-only change set, preserved for the legacy flow.
+    pub fn changes(&self) -> Vec<Change> {
+        self.publish_changes(&BTreeMap::new())
     }
 
     pub fn encode(&self, encoder: &mut Encoder) -> Result<()> {

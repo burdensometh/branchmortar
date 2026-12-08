@@ -138,6 +138,11 @@ impl<'a> Session<'a> {
                 admin::receipt_fields(db.publish(&request)?),
             )),
             Command::Abort(request) => Ok(seq("aborted", db.abort(&request)?)),
+            Command::Decide {
+                request,
+                key,
+                verdict,
+            } => Ok(admin::decided(&db.decide(&request, &key, verdict)?, &key)),
             Command::Flush => Ok(Reply::ok("flushed", [db.flush()?.to_string()])),
             Command::Compact => Ok(Reply::ok("compacted", [db.compact()?.to_string()])),
             Command::Clean => admin::artifacts("cleaned", db.clean()?),

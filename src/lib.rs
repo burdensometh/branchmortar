@@ -10,3 +10,4 @@ pub mod wire;
 
 pub use disk::{Error, Kind, Result};
 pub use engine::{Database, Options};
+pub use merge::{Resolution, Verdict};

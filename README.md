@@ -45,9 +45,35 @@ A view looks at its own branch up to a fixed revision and then walks its immutab
 
 ## Reviewing and publishing a merge
 
-A branch merges into the parent identity from which it forked. `PREPARE request source target policy` captures the source head, target head and common base. It compares all effective source edits against that base. The plan stores those three states and the original version of each reported key. An identical value on both sides is equivalent, even when each branch wrote it separately. A change made on only one side wins without conflict. Distinct edits on both sides conflict, including update versus deletion. The policy `reject` leaves a conflicting plan unable to publish. `source` and `target` resolve conflict keys in favor of one side.
+A branch merges into the parent identity from which it forked. `PREPARE request source target policy` captures the source head, target head and common base. It compares all effective source edits against that base. The plan stores those three states and the original version of each reported key. An identical value on both sides is equivalent, even when each branch wrote it separately. A change made on only one side wins without conflict. Distinct edits on both sides conflict, including update versus deletion. The policy `reject` leaves a conflicting plan unable to publish. `source` and `target` resolve conflict keys in favor of one side. The policy `review` opens an item-by-item adjudication queue: every conflict key must receive an explicit verdict before the plan can publish.
 
-`PUBLISH request` applies the captured source edits using the chosen policy. If the target advances, publication returns `stale` and the operator can prepare a new request. Later source writes do not change the prepared edits. The WAL record binds the selected writes and their terminal receipt. Empty and target-only merges still receive a terminal receipt, and a target with zero merged writes keeps its previous head. Retrying publication returns that same receipt even after a restart or newer writes. Review orphaned requests using `PLAN` or `PLANS`, and retire a prepared request with `ABORT`. Merge previews hold at most 512 changed keys and 20 MiB of key and value payload.
+`DECIDE request key choice [value]` records the verdict for one conflict key in the same plan. Keys use hexadecimal on the socket. The choice is one of:
+
+- `target` — keep the captured mainline (target) cell; the key is not part of the publish batch, so its existing version and stamp are untouched.
+- `source` — adopt the captured branch (source) cell, including a source deletion tombstone.
+- `custom` — write a brand-new value supplied as hexadecimal, or `~` for an explicit empty (live) value. The fourth field carries the value; the bare form `DECIDE request key HEX` is shorthand for a custom verdict.
+
+Choices are case- and separator-tolerant: `main`/`mainline`/`ours`/`keep` alias `target`, `branch`/`theirs`/`take`/`adopt` alias `source`, and `new`/`value`/`fill`/`override` alias `custom`; the command names `RESOLVE`, `ADJUDICATE`, `CHOOSE`, `VERDICT` and `JUDGE` are accepted as aliases for `DECIDE`. Re-issuing a verdict for the same key replaces the previous choice while the plan is prepared. Each verdict is appended to the WAL as a checksummed `decide` record and synchronized before acknowledgement, so restarting the daemon and running `PLAN request` shows every confirmed choice and the review can continue without redoing them. `PLAN` edit rows append the current choice (`-`, `target`, `source` or `custom`); every decided key additionally emits a `verdict` data row with the key, choice and the custom value hex (`-` for target/source), keeping large custom payloads out of the fixed-width edit row. The `PLAN` header and `PLANS` merge rows carry the number of decided and still-pending conflicts.
+
+While any conflict lacks a verdict under `review` (or a `reject` plan has not been adjudicated), `PUBLISH request` returns `conflict` and the target branch receives no merge writes at all — automatic source-only and equivalent entries are held in the same plan and are only applied by the single publish batch. A recorded verdict also overrides the global `source`/`target` policy for that one key, and adjudicating every conflict turns a `reject` plan into a publishable one.
+
+`PUBLISH request` applies the captured source edits and the adjudicated choices as one atomic batch using the chosen policy. If the target advances after preparation, publication returns `stale`; the request and all of its verdicts stay in the catalog and remain fully viewable with `PLAN`/`PLANS` (and can be retired with `ABORT`), while the operator prepares a new request for the moved target. Later source writes do not change the prepared edits or the verdicts. The WAL record binds the selected writes and their terminal receipt. Empty and target-only merges still receive a terminal receipt, and a target with zero merged writes keeps its previous head. Retrying publication returns that same receipt even after a restart or newer writes. Review orphaned requests using `PLAN` or `PLANS`, and retire a prepared request with `ABORT`. Merge previews hold at most 512 changed keys and 20 MiB of key and value payload; custom verdict payloads are bounded by the same 16 KiB per-value limit and the retained review budget.
+
+A review session looks like this:
+
+```sh
+target/release/branchmortar session var/branchmortar.sock <<'EOF'
+PREPARE review draft main review
+PLAN review - 16
+DECIDE review 6b656570 target
+DECIDE review 74616b65 source
+DECIDE review 637573746f6d custom 6e65772d76616c7565
+PLAN review - 16
+PUBLISH review
+EOF
+```
+
+The first `PLAN` lists each conflict with its three captured cells and pending choice columns; after the three `DECIDE` lines the header reports `decided=3 pending=0` and `PUBLISH` applies exactly the derived batch.
 
 ## Files, maintenance and audit
 
@@ -72,6 +98,9 @@ BranchMortar serializes WAL publication and table maintenance under a writer loc
 cargo test --offline --locked --all-targets
 cargo build --offline --locked --release --bin branchmortar
 python3 -B scripts/smoke.py --binary target/release/branchmortar
+python3 -B scripts/review_check.py --binary target/release/branchmortar
 ```
 
-The smoke program launches one daemon and two editing connections, keeps a stable reader, flushes two tables, exercises a conflict, compacts and restarts the daemon. The built-in fault control is available for a disposable store. For example, `--fault publish-synced:exit` causes a deliberate process exit after the terminal frame is synchronized and before the publishing client receives its response. `POINT:pause` emits a boundary marker and waits for a supervisor to stop the test process.
+The smoke program launches one daemon and two editing connections, keeps a stable reader, flushes two tables, exercises a conflict, compacts and restarts the daemon. The review checker drives the per-key adjudication workflow over the socket: three conflict verdicts in one plan, command/choice aliases, the unresolved-publish gate, decision persistence across an unclean restart, stale-target rejection with retained verdicts, source writes during review, and a `decide-synced:exit` fault recovery.
+
+The built-in fault control is available for a disposable store. For example, `--fault publish-synced:exit` causes a deliberate process exit after the terminal frame is synchronized and before the publishing client receives its response; `--fault decide-synced:exit` does the same after a verdict frame is synchronized. `POINT:pause` emits a boundary marker and waits for a supervisor to stop the test process.

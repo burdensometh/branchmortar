@@ -4,7 +4,7 @@ use std::sync::{RwLock, RwLockReadGuard, RwLockWriteGuard};
 use crate::disk::{label, validate_root, DirectoryLock, Error, Kind, Result};
 use crate::graph::{Branch, BranchId, Revision, Root, Snapshot, View};
 use crate::journal::{Event, FrameInfo, Journal, Replay};
-use crate::merge::{Decision, Plan, PlanRecord, Policy, Receipt, Status};
+use crate::merge::{Decision, Plan, PlanRecord, Policy, Receipt, Status, Verdict};
 use crate::tables::{
     check_batch, check_key, Artifact, Cell, Change, Page, Range, Store, StoreCheck, MAX_BATCH,
 };
@@ -350,6 +350,51 @@ impl Database {
             },
             &self.gate,
         )
+    }
+
+    /// Record one conflict key's verdict in the prepared review plan.
+    ///
+    /// The verdict is appended to the WAL and synchronized before this returns,
+    /// so it survives a daemon restart and the review can resume. Replacing a
+    /// previous verdict for the same key is allowed while the plan is prepared.
+    pub fn decide(&self, request: &str, key: &[u8], verdict: Verdict) -> Result<PlanRecord> {
+        label(request)?;
+        check_key(key)?;
+        verdict.check()?;
+        let mut state = self.write_state()?;
+        state
+            .catalog
+            .merges
+            .validate_decision(request, key, &verdict)?;
+        state.commit(
+            Event::Decide {
+                request: request.to_owned(),
+                key: key.to_vec(),
+                verdict: verdict.clone(),
+            },
+            &self.gate,
+        )?;
+        Ok(state.catalog.merges.visit(request)?.clone())
+    }
+
+    /// Alias for [`Database::decide`] using the "resolve" vocabulary.
+    pub fn resolve(&self, request: &str, key: &[u8], verdict: Verdict) -> Result<PlanRecord> {
+        self.decide(request, key, verdict)
+    }
+
+    /// Alias for [`Database::decide`] using the "adjudicate" vocabulary.
+    pub fn adjudicate(
+        &self,
+        request: &str,
+        key: &[u8],
+        verdict: Verdict,
+    ) -> Result<PlanRecord> {
+        self.decide(request, key, verdict)
+    }
+
+    /// Alias for [`Database::decide`] using the "choose" vocabulary.
+    pub fn choose(&self, request: &str, key: &[u8], verdict: Verdict) -> Result<PlanRecord> {
+        self.decide(request, key, verdict)
     }
 
     pub fn plan(&self, request: &str) -> Result<PlanRecord> {

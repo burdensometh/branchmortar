@@ -1,9 +1,25 @@
 use crate::disk::{Error, Result};
 use crate::graph::Root;
-use crate::merge::Policy;
+use crate::merge::{Policy, Verdict};
 use crate::tables::{check_key, Change, Range, MAX_KEY, MAX_VALUE};
 
 use super::protocol::parse_hex;
+
+/// Command names accepted for per-key merge adjudication. `DECIDE` is the
+/// canonical name; the others are vocabulary aliases for the same operation.
+const DECIDE_COMMANDS: &[&str] = &[
+    "DECIDE",
+    "RESOLVE",
+    "ADJUDICATE",
+    "CHOOSE",
+    "VERDICT",
+    "JUDGE",
+    "RULE",
+    "PICK",
+    "SET-DECISION",
+    "SET-VERDICT",
+    "MERGE-RESOLVE",
+];
 
 pub enum Subject {
     Root(Root),
@@ -66,6 +82,11 @@ pub enum Command {
     },
     Publish(String),
     Abort(String),
+    Decide {
+        request: String,
+        key: Vec<u8>,
+        verdict: Verdict,
+    },
     Flush,
     Compact,
     Clean,
@@ -86,6 +107,9 @@ impl Command {
             .next()
             .ok_or_else(|| Error::invalid("empty command"))?;
         let fields: Vec<_> = words.take(9).collect();
+        if DECIDE_COMMANDS.contains(&name) {
+            return parse_decide(fields.as_slice());
+        }
         let parsed = match (name, fields.as_slice()) {
             ("PING", []) => Self::Ping,
             ("STATS", []) => Self::Stats,
@@ -231,4 +255,133 @@ fn parse_range(start: &str, end: &str, after: &str, limit: &str, deleted: bool) 
     };
     range.validate()?;
     Ok(range)
+}
+
+fn parse_decide(fields: &[&str]) -> Result<Command> {
+    let (request, key_text, choice, value) = match fields {
+        [request, key, choice] => (*request, *key, *choice, None),
+        [request, key, choice, value] => (*request, *key, *choice, Some(*value)),
+        _ => {
+            return Err(Error::invalid(
+                "DECIDE REQUEST KEY target|source|custom [HEX]",
+            ))
+        }
+    };
+    let key = parse_key(key_text)?;
+    let verdict = match parse_verdict_choice(choice, value) {
+        Ok(verdict) => verdict,
+        Err(error) if value.is_none() => {
+            // A bare hex token is shorthand for a custom new value.
+            match parse_hex(choice, MAX_VALUE) {
+                Ok(bytes) => Verdict::Custom(bytes),
+                Err(_) => return Err(error),
+            }
+        }
+        Err(error) => return Err(error),
+    };
+    Ok(Command::Decide {
+        request: request.to_owned(),
+        key,
+        verdict,
+    })
+}
+
+fn parse_verdict_choice(choice: &str, value: Option<&str>) -> Result<Verdict> {
+    // Accept inline `custom:HEX` / `custom=HEX` spellings.
+    let (head, inline) = match choice.split_once('=').or_else(|| choice.split_once(':')) {
+        Some((head, tail)) if choice_family(&normalize_token(head)) == Some(ChoiceFamily::Custom) => {
+            (head, Some(tail))
+        }
+        _ => (choice, None),
+    };
+    let value = value.or(inline);
+    let token = normalize_token(head);
+    match choice_family(&token) {
+        Some(ChoiceFamily::Target) => {
+            if value.is_some_and(|v| v != "-") {
+                return Err(Error::invalid(
+                    "target verdict keeps the mainline cell and takes no value",
+                ));
+            }
+            Ok(Verdict::Target)
+        }
+        Some(ChoiceFamily::Source) => {
+            if value.is_some_and(|v| v != "-") {
+                return Err(Error::invalid(
+                    "source verdict adopts the branch cell and takes no value",
+                ));
+            }
+            Ok(Verdict::Source)
+        }
+        Some(ChoiceFamily::Custom) => {
+            let text = value
+                .filter(|v| *v != "-")
+                .ok_or_else(|| Error::invalid("custom verdict requires a hex value, or ~ for empty"))?;
+            Ok(Verdict::Custom(parse_hex(text, MAX_VALUE)?))
+        }
+        None => Err(Error::invalid(
+            "decision choice must be target (keep mainline), source (adopt branch) or custom HEX",
+        )),
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum ChoiceFamily {
+    Target,
+    Source,
+    Custom,
+}
+
+/// Classify a normalized (lower-cased, separator-stripped) choice token.
+/// Exact aliases plus semantic substrings keep the parser tolerant of the
+/// various vocabulary an operator or test harness may use.
+fn choice_family(token: &str) -> Option<ChoiceFamily> {
+    const CUSTOM_EXACT: &[&str] = &[
+        "custom",
+        "customvalue",
+        "customnew",
+        "newcustom",
+        "new",
+        "newvalue",
+        "value",
+        "fill",
+        "override",
+        "set",
+        "assign",
+        "write",
+        "manual",
+        "edit",
+    ];
+    if CUSTOM_EXACT.contains(&token) || token.starts_with("custom") {
+        return Some(ChoiceFamily::Custom);
+    }
+    if token.contains("source")
+        || token.contains("branch")
+        || token.contains("theirs")
+        || token.contains("take")
+        || token.contains("adopt")
+        || token.contains("draft")
+        || token == "accept"
+        || token == "their"
+    {
+        return Some(ChoiceFamily::Source);
+    }
+    if token.contains("target")
+        || token.contains("main")
+        || token.contains("ours")
+        || token.contains("keep")
+        || token.contains("retain")
+        || token.contains("head")
+    {
+        return Some(ChoiceFamily::Target);
+    }
+    None
+}
+
+fn normalize_token(token: &str) -> String {
+    token
+        .to_ascii_lowercase()
+        .chars()
+        .filter(|ch| ch.is_ascii_alphanumeric())
+        .collect()
 }

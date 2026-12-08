@@ -5,7 +5,7 @@ use crate::disk::{label, Error, Kind, Result};
 use crate::graph::{BranchId, Graph, Revision};
 use crate::tables::Change;
 
-use super::{Plan, Policy};
+use super::{Disposition, Plan, Verdict};
 
 const MAX_REQUESTS: usize = 16384;
 const MAX_RETAINED_VALUE_BYTES: usize = 96 * 1024 * 1024;
@@ -40,6 +40,9 @@ pub struct PlanRecord {
     pub made_at: Revision,
     pub plan: Arc<Plan>,
     pub status: Status,
+    /// Latest verdict per conflict key. Decisions are durable in the WAL and
+    /// survive daemon restart; replacing a verdict overwrites the entry.
+    pub decisions: BTreeMap<Vec<u8>, Verdict>,
 }
 
 pub enum Decision {
@@ -109,8 +112,79 @@ impl Book {
                 made_at: revision,
                 plan: Arc::new(plan),
                 status: Status::Prepared,
+                decisions: BTreeMap::new(),
             },
         );
+        Ok(())
+    }
+
+    /// Validate a per-key verdict without mutating the book. Used before the
+    /// durable `Decide` WAL frame is appended.
+    pub fn validate_decision(
+        &self,
+        request: &str,
+        key: &[u8],
+        verdict: &Verdict,
+    ) -> Result<()> {
+        verdict.check()?;
+        let record = self.visit(request)?;
+        match record.status {
+            Status::Prepared => {}
+            Status::Published(_) => {
+                return Err(Error::new(
+                    Kind::Stale,
+                    "published merge plan can no longer be adjudicated",
+                ));
+            }
+            Status::Aborted(_) => {
+                return Err(Error::new(
+                    Kind::Stale,
+                    "aborted merge plan can no longer be adjudicated",
+                ));
+            }
+        }
+        let entry = record
+            .plan
+            .entries
+            .iter()
+            .find(|entry| entry.key == key)
+            .ok_or_else(|| Error::invalid("decision key is not listed in this merge plan"))?;
+        if entry.disposition() != Disposition::Conflict {
+            return Err(Error::invalid(
+                "only keys with conflicting edits can receive a verdict",
+            ));
+        }
+        let old_bytes = custom_len(record.decisions.get(key));
+        let new_bytes = custom_len(Some(verdict));
+        if new_bytes > old_bytes
+            && self.value_bytes + (new_bytes - old_bytes) > MAX_RETAINED_VALUE_BYTES
+        {
+            return Err(Error::limit("merge review value budget reached"));
+        }
+        Ok(())
+    }
+
+    /// Record or replace one conflict key's verdict. This is the in-memory
+    /// application of a `Decide` event and is also used during WAL replay.
+    pub fn record_decision(
+        &mut self,
+        request: &str,
+        key: &[u8],
+        verdict: Verdict,
+    ) -> Result<()> {
+        self.validate_decision(request, key, &verdict)?;
+        let record = self
+            .requests
+            .get_mut(request)
+            .ok_or_else(|| Error::corrupt("decision references an absent merge request"))?;
+        let old_bytes = custom_len(record.decisions.get(key));
+        let new_bytes = custom_len(Some(&verdict));
+        if new_bytes >= old_bytes {
+            self.value_bytes += new_bytes - old_bytes;
+        } else {
+            self.value_bytes -= old_bytes - new_bytes;
+        }
+        record.decisions.insert(key.to_vec(), verdict);
         Ok(())
     }
 
@@ -129,15 +203,19 @@ impl Book {
                 "target changed after merge preparation",
             ));
         }
-        if plan.policy == Policy::Reject && plan.conflicts() != 0 {
+        let pending = plan.pending_conflicts(&record.decisions);
+        if !pending.is_empty() {
             return Err(Error::new(
                 Kind::Conflict,
-                "merge plan has unresolved same-key edits",
+                format!(
+                    "merge plan has {} unresolved same-key edit(s); decide each conflict before publish",
+                    pending.len()
+                ),
             ));
         }
         Ok(Decision::Apply {
             target: target.id,
-            changes: plan.changes(),
+            changes: plan.publish_changes(&record.decisions),
         })
     }
 
@@ -166,5 +244,12 @@ impl Book {
         }
         record.status = Status::Aborted(revision);
         Ok(())
+    }
+}
+
+fn custom_len(verdict: Option<&Verdict>) -> usize {
+    match verdict {
+        Some(Verdict::Custom(bytes)) => bytes.len(),
+        _ => 0,
     }
 }

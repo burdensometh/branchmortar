@@ -8,6 +8,7 @@ use crate::tables::FilePhase;
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Point {
     PrepareSynced,
+    DecideSynced,
     PublishBeforeAppend,
     PublishSynced,
     WriteSynced,
@@ -19,6 +20,7 @@ impl Point {
     pub fn as_str(self) -> &'static str {
         match self {
             Self::PrepareSynced => "prepare-synced",
+            Self::DecideSynced => "decide-synced",
             Self::PublishBeforeAppend => "publish-before-append",
             Self::PublishSynced => "publish-synced",
             Self::WriteSynced => "write-synced",
@@ -30,6 +32,7 @@ impl Point {
     fn parse(value: &str) -> Result<Self> {
         match value {
             "prepare-synced" => Ok(Self::PrepareSynced),
+            "decide-synced" => Ok(Self::DecideSynced),
             "publish-before-append" => Ok(Self::PublishBeforeAppend),
             "publish-synced" => Ok(Self::PublishSynced),
             "write-synced" => Ok(Self::WriteSynced),
@@ -85,6 +88,7 @@ impl Gate {
     pub fn wal(&self, phase: WritePhase, revision: Revision, event: &str) {
         let point = match (phase, event) {
             (WritePhase::AfterSync, "prepare") => Point::PrepareSynced,
+            (WritePhase::AfterSync, "decide") => Point::DecideSynced,
             (WritePhase::BeforeAppend, "publish") => Point::PublishBeforeAppend,
             (WritePhase::AfterSync, "publish") => Point::PublishSynced,
             (WritePhase::AfterSync, "write") => Point::WriteSynced,

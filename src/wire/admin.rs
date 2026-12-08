@@ -1,7 +1,7 @@
 use crate::disk::{label, Result};
 use crate::engine::{Database, ReadPoint};
 use crate::graph::{Branch, Snapshot};
-use crate::merge::{PlanRecord, Receipt, Status};
+use crate::merge::{PlanRecord, Receipt, Status, Verdict};
 use crate::tables::{Artifact, Range, Stamp};
 
 use super::protocol::{hex, Reply};
@@ -82,13 +82,14 @@ pub fn receipt_fields(receipt: Receipt) -> [String; 3] {
     ]
 }
 
-fn plan_fields(record: &PlanRecord) -> [String; 11] {
+fn plan_fields(record: &PlanRecord) -> [String; 13] {
     let plan = &record.plan;
     let terminal = match record.status {
         Status::Prepared => None,
         Status::Aborted(revision) => Some(revision),
         Status::Published(receipt) => Some(receipt.revision),
     };
+    let (decided, pending) = decision_progress(record);
     [
         record.request.clone(),
         record.made_at.to_string(),
@@ -101,11 +102,44 @@ fn plan_fields(record: &PlanRecord) -> [String; 11] {
         plan.base.head().through.to_string(),
         plan.policy.as_str().to_owned(),
         plan.conflicts().to_string(),
+        decided.to_string(),
+        pending.to_string(),
     ]
+}
+
+/// `(decided conflicts, conflicts still requiring a verdict)` for the record.
+fn decision_progress(record: &PlanRecord) -> (usize, usize) {
+    let decided = record.plan.decided_conflicts(&record.decisions);
+    let pending = record.plan.pending_conflicts(&record.decisions).len();
+    (decided, pending)
 }
 
 pub fn prepared(record: &PlanRecord) -> Reply {
     Reply::ok("prepared", plan_fields(record))
+}
+
+pub fn decided(record: &PlanRecord, key: &[u8]) -> Reply {
+    let verdict = record
+        .decisions
+        .get(key)
+        .expect("a successful DECIDE recorded its verdict");
+    let (decided, pending) = decision_progress(record);
+    let value = match verdict {
+        Verdict::Custom(bytes) => hex(bytes),
+        _ => "-".to_owned(),
+    };
+    Reply::ok(
+        "decided",
+        [
+            record.request.clone(),
+            hex(key),
+            verdict.choice_str().to_owned(),
+            value,
+            decided.to_string(),
+            pending.to_string(),
+            record.plan.conflicts().to_string(),
+        ],
+    )
 }
 
 pub fn plan(record: &PlanRecord, after: Option<Vec<u8>>, limit: usize) -> Result<Reply> {
@@ -122,14 +156,33 @@ pub fn plan(record: &PlanRecord, after: Option<Vec<u8>>, limit: usize) -> Result
             .chain([read::heading(&next), entries.len().to_string()]),
     );
     for entry in &entries[start..end] {
+        let verdict = record.decisions.get(&entry.key);
+        let choice = verdict.map(Verdict::choice_str).unwrap_or("-");
         reply.row(
             "edit",
             [hex(&entry.key), entry.disposition().as_str().to_owned()]
                 .into_iter()
                 .chain(read::cell_fields(&entry.base))
                 .chain(read::cell_fields(&entry.source))
-                .chain(read::cell_fields(&entry.target)),
+                .chain(read::cell_fields(&entry.target))
+                .chain([choice.to_owned()]),
         )?;
+        // The full verdict payload (notably a large custom value) travels in
+        // its own row so an edit row stays within the reply line budget.
+        if let Some(verdict) = verdict {
+            let value = match verdict {
+                Verdict::Custom(bytes) => hex(bytes),
+                _ => "-".to_owned(),
+            };
+            reply.row(
+                "verdict",
+                [
+                    hex(&entry.key),
+                    verdict.choice_str().to_owned(),
+                    value,
+                ],
+            )?;
+        }
     }
     Ok(reply)
 }
@@ -289,7 +342,8 @@ pub fn help() -> Result<Reply> {
         "STAGED",
         "COMMIT",
         "DISCARD",
-        "PREPARE REQUEST SOURCE TARGET reject|source|target",
+        "PREPARE REQUEST SOURCE TARGET reject|source|target|review",
+        "DECIDE REQUEST KEY target|source|custom HEX",
         "PLAN REQUEST AFTER LIMIT",
         "PLANS AFTER LIMIT",
         "PUBLISH REQUEST",

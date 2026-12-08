@@ -99,6 +99,10 @@ impl Catalog {
                 self.merges.abort(&request, revision)?;
                 Ok(0)
             }
+            Event::Decide { request, key, verdict } => {
+                self.merges.record_decision(&request, &key, verdict)?;
+                Ok(0)
+            }
         }
     }
 
