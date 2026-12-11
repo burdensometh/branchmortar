@@ -1,7 +1,7 @@
 use crate::disk::{Error, Kind, Result};
 use crate::graph::{BranchId, Graph, Revision};
 use crate::journal::{Event, Journal};
-use crate::merge::{Book, Decision, Receipt};
+use crate::merge::{Book, CloseDecision, Decision, Receipt};
 use crate::tables::{Change, History, Stamp, Store};
 
 use super::fault::Gate;
@@ -93,6 +93,33 @@ impl Catalog {
                         writes: changes.len(),
                     },
                 )?;
+                Ok(seen)
+            }
+            Event::Close {
+                request,
+                branch,
+                source,
+                changes,
+            } => {
+                match self.merges.close_decision(&self.graph, &request)? {
+                    CloseDecision::Apply {
+                        target,
+                        source: origin,
+                        changes: expected,
+                    } if target == branch && origin == source && expected == changes => (),
+                    _ => return Err(Error::corrupt("close WAL event differs from its plan")),
+                }
+                let seen =
+                    self.apply_changes(history, revision, branch, &changes, persist_through)?;
+                self.merges.mark_closed(
+                    &request,
+                    Receipt {
+                        revision,
+                        target: branch,
+                        writes: changes.len(),
+                    },
+                )?;
+                self.graph.drop_branch(source)?;
                 Ok(seen)
             }
             Event::Abort { request } => {

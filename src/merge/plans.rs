@@ -21,6 +21,7 @@ pub struct Receipt {
 pub enum Status {
     Prepared,
     Published(Receipt),
+    Closed(Receipt),
     Aborted(Revision),
 }
 
@@ -29,6 +30,7 @@ impl Status {
         match self {
             Self::Prepared => "prepared",
             Self::Published(_) => "published",
+            Self::Closed(_) => "closed",
             Self::Aborted(_) => "aborted",
         }
     }
@@ -46,6 +48,15 @@ pub enum Decision {
     Already(Receipt),
     Apply {
         target: BranchId,
+        changes: Vec<Change>,
+    },
+}
+
+pub enum CloseDecision {
+    Already(Receipt),
+    Apply {
+        target: BranchId,
+        source: BranchId,
         changes: Vec<Change>,
     },
 }
@@ -117,10 +128,51 @@ impl Book {
     pub fn decision(&self, graph: &Graph, request: &str) -> Result<Decision> {
         let record = self.visit(request)?;
         match record.status {
-            Status::Published(receipt) => return Ok(Decision::Already(receipt)),
+            Status::Published(receipt) | Status::Closed(receipt) => {
+                return Ok(Decision::Already(receipt))
+            }
             Status::Aborted(_) => return Err(Error::new(Kind::Stale, "merge was aborted")),
             Status::Prepared => (),
         }
+        let (target, changes) = Self::pending(graph, record)?;
+        Ok(Decision::Apply { target, changes })
+    }
+
+    pub fn close_decision(&self, graph: &Graph, request: &str) -> Result<CloseDecision> {
+        let record = self.visit(request)?;
+        match record.status {
+            Status::Closed(receipt) => return Ok(CloseDecision::Already(receipt)),
+            Status::Published(_) => {
+                return Err(Error::new(
+                    Kind::Stale,
+                    "merge was already published without closing the source",
+                ))
+            }
+            Status::Aborted(_) => return Err(Error::new(Kind::Stale, "merge was aborted")),
+            Status::Prepared => (),
+        }
+        let source = record.plan.source_id();
+        let current = graph.branch_by_id(source).map_err(|_| {
+            Error::new(
+                Kind::Stale,
+                "source branch was retired after merge preparation",
+            )
+        })?;
+        if current.view != record.plan.source {
+            return Err(Error::new(
+                Kind::Stale,
+                "source changed after merge preparation",
+            ));
+        }
+        let (target, changes) = Self::pending(graph, record)?;
+        Ok(CloseDecision::Apply {
+            target,
+            source,
+            changes,
+        })
+    }
+
+    fn pending(graph: &Graph, record: &PlanRecord) -> Result<(BranchId, Vec<Change>)> {
         let plan = &record.plan;
         let target = graph.require_writable(plan.target_id())?;
         if target.view != plan.target {
@@ -135,10 +187,7 @@ impl Book {
                 "merge plan has unresolved same-key edits",
             ));
         }
-        Ok(Decision::Apply {
-            target: target.id,
-            changes: plan.changes(),
-        })
+        Ok((target.id, plan.changes()))
     }
 
     pub fn mark_published(&mut self, request: &str, receipt: Receipt) -> Result<()> {
@@ -150,6 +199,18 @@ impl Book {
             return Err(Error::corrupt("publish repeats a terminal merge request"));
         }
         record.status = Status::Published(receipt);
+        Ok(())
+    }
+
+    pub fn mark_closed(&mut self, request: &str, receipt: Receipt) -> Result<()> {
+        let record = self
+            .requests
+            .get_mut(request)
+            .ok_or_else(|| Error::corrupt("close references an absent merge request"))?;
+        if record.status != Status::Prepared {
+            return Err(Error::corrupt("close repeats a terminal merge request"));
+        }
+        record.status = Status::Closed(receipt);
         Ok(())
     }
 

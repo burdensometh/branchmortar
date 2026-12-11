@@ -4,7 +4,7 @@ use std::sync::{RwLock, RwLockReadGuard, RwLockWriteGuard};
 use crate::disk::{label, validate_root, DirectoryLock, Error, Kind, Result};
 use crate::graph::{Branch, BranchId, Revision, Root, Snapshot, View};
 use crate::journal::{Event, FrameInfo, Journal, Replay};
-use crate::merge::{Decision, Plan, PlanRecord, Policy, Receipt, Status};
+use crate::merge::{CloseDecision, Decision, Plan, PlanRecord, Policy, Receipt, Status};
 use crate::tables::{
     check_batch, check_key, Artifact, Cell, Change, Page, Range, Store, StoreCheck, MAX_BATCH,
 };
@@ -313,8 +313,9 @@ impl Database {
             .merges
             .decision(&state.catalog.graph, request)?
         else {
-            let Status::Published(receipt) = state.catalog.merges.visit(request)?.status else {
-                return Err(Error::corrupt("terminal merge lost its receipt"));
+            let receipt = match state.catalog.merges.visit(request)?.status {
+                Status::Published(receipt) | Status::Closed(receipt) => receipt,
+                _ => return Err(Error::corrupt("terminal merge lost its receipt")),
             };
             return Ok(receipt);
         };
@@ -334,6 +335,41 @@ impl Database {
         })
     }
 
+    pub fn close(&self, request: &str) -> Result<Receipt> {
+        label(request)?;
+        let mut state = self.write_state()?;
+        let CloseDecision::Apply {
+            target,
+            source,
+            changes,
+        } = state
+            .catalog
+            .merges
+            .close_decision(&state.catalog.graph, request)?
+        else {
+            let receipt = match state.catalog.merges.visit(request)?.status {
+                Status::Closed(receipt) => receipt,
+                _ => return Err(Error::corrupt("terminal close lost its receipt")),
+            };
+            return Ok(receipt);
+        };
+        let writes = changes.len();
+        let revision = state.commit(
+            Event::Close {
+                request: request.to_owned(),
+                branch: target,
+                source,
+                changes,
+            },
+            &self.gate,
+        )?;
+        Ok(Receipt {
+            revision,
+            target,
+            writes,
+        })
+    }
+
     pub fn abort(&self, request: &str) -> Result<Revision> {
         label(request)?;
         let mut state = self.write_state()?;
@@ -342,6 +378,12 @@ impl Database {
             Status::Aborted(revision) => return Ok(revision),
             Status::Published(_) => {
                 return Err(Error::new(Kind::Stale, "published merge cannot be aborted"))
+            }
+            Status::Closed(_) => {
+                return Err(Error::new(
+                    Kind::Stale,
+                    "closed merge cannot be aborted",
+                ))
             }
         }
         state.commit(

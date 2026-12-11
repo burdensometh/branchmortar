@@ -52,16 +52,18 @@ class Client:
 
 
 class Server:
-    def __init__(self, binary, room):
+    def __init__(self, binary, room, fault=None):
         self.binary = binary
         self.data = room / "db"
         self.socket = room / "s"
+        self.fault = fault
         self.process = None
 
     def start(self):
-        self.process = subprocess.Popen([
-            str(self.binary), "serve", "--data", str(self.data), "--socket", str(self.socket)
-        ])
+        command = [str(self.binary), "serve", "--data", str(self.data), "--socket", str(self.socket)]
+        if self.fault:
+            command += ["--fault", self.fault]
+        self.process = subprocess.Popen(command)
         deadline = time.monotonic() + 12
         while time.monotonic() < deadline:
             if self.process.poll() is not None:
@@ -162,6 +164,44 @@ def run(binary, room):
             assert reader.ask("AUDIT branch:main - -")[0][-1] == "0"
             archive_roundtrip(binary, server, room)
             print(f"reopened pid={server.process.pid} single publish frame={receipt[2]}")
+        close_roundtrip(binary, room)
+    finally:
+        server.stop()
+
+
+def close_roundtrip(binary, room):
+    space = room / "close"
+    space.mkdir()
+    server = Server(binary, space, fault="close-synced:exit")
+    try:
+        server.start()
+        with Client(server.socket) as client:
+            client.ask(f"PUT main {hx('doc')} {hx('base')}")
+            client.ask("SEAL main origin")
+            client.ask("FORK origin draft")
+            client.ask(f"PUT draft {hx('doc')} {hx('field')}")
+            client.ask("PREPARE land draft main source")
+            crashed = False
+            try:
+                client.ask("CLOSE land")
+            except (AssertionError, OSError):
+                crashed = True
+        assert crashed, "close-synced fault did not cut the connection"
+        status = server.process.wait(timeout=10)
+        assert status == 86, status
+        server.process = None
+        server.fault = None
+        server.start()
+        with Client(server.socket) as client:
+            receipt = int(get(client, "branch:main", "doc")[2])
+            closed = client.ask("CLOSE land")[0]
+            assert closed[3:] == ["0", "1"], closed
+            assert int(closed[2]) == receipt, (closed, receipt)
+            assert get(client, "branch:main", "doc") == ["value", "0", closed[2], hx("field")]
+            assert get(client, "snapshot:origin", "doc")[-1] == hx("base")
+            client.ask("GET branch:draft 646f63", failure="missing")
+            assert [row[1] for row in client.ask("WAL 0 64")[1:] if row[2] == "close"] == [closed[2]]
+            print(f"closed merge={closed[2]} source retired")
     finally:
         server.stop()
 

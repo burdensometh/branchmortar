@@ -88,6 +88,7 @@ fn plan_fields(record: &PlanRecord) -> [String; 11] {
         Status::Prepared => None,
         Status::Aborted(revision) => Some(revision),
         Status::Published(receipt) => Some(receipt.revision),
+        Status::Closed(receipt) => Some(receipt.revision),
     };
     [
         record.request.clone(),
@@ -293,6 +294,7 @@ pub fn help() -> Result<Reply> {
         "PLAN REQUEST AFTER LIMIT",
         "PLANS AFTER LIMIT",
         "PUBLISH REQUEST",
+        "CLOSE REQUEST",
         "ABORT REQUEST",
         "FLUSH",
         "COMPACT",

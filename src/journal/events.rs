@@ -35,6 +35,12 @@ pub enum Event {
         branch: BranchId,
         changes: Vec<Change>,
     },
+    Close {
+        request: String,
+        branch: BranchId,
+        source: BranchId,
+        changes: Vec<Change>,
+    },
     Abort {
         request: String,
     },
@@ -51,6 +57,7 @@ impl Event {
             Self::DropBranch { .. } => "drop-branch",
             Self::Prepare { .. } => "prepare",
             Self::Publish { .. } => "publish",
+            Self::Close { .. } => "close",
             Self::Abort { .. } => "abort",
         }
     }
@@ -103,6 +110,18 @@ impl Event {
                 encoder.u8(9);
                 encoder.string(request)?;
             }
+            Self::Close {
+                request,
+                branch,
+                source,
+                changes,
+            } => {
+                encoder.u8(10);
+                encoder.string(request)?;
+                encoder.u64(*branch);
+                encoder.u64(*source);
+                encode_changes(encoder, changes)?;
+            }
         }
         Ok(())
     }
@@ -141,6 +160,12 @@ impl Event {
             }),
             9 => Ok(Self::Abort {
                 request: decode_label(decoder)?,
+            }),
+            10 => Ok(Self::Close {
+                request: decode_label(decoder)?,
+                branch: decoder.u64()?,
+                source: decoder.u64()?,
+                changes: decode_changes(decoder, MAX_PLAN_KEYS, true)?,
             }),
             tag => Err(Error::corrupt(format!("unknown WAL event type {tag}"))),
         }

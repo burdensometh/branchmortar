@@ -31,7 +31,7 @@ BYE
 EOF
 ```
 
-The example merges the draft's change to `doc`. Main keeps its other new key, and the original snapshot still returns the old revision of `doc`. Rerun `PUBLISH review` after restarting with the same data directory to retrieve the original receipt. `HELP` lists protocol commands.
+The example merges the draft's change to `doc`. Main keeps its other new key, and the original snapshot still returns the old revision of `doc`. Rerun `PUBLISH review` after restarting with the same data directory to retrieve the original receipt. To merge and retire the source in one step, use `CLOSE review` instead of `PUBLISH review`. `HELP` lists protocol commands.
 
 ## Keys, versions and views
 
@@ -48,6 +48,8 @@ A view looks at its own branch up to a fixed revision and then walks its immutab
 A branch merges into the parent identity from which it forked. `PREPARE request source target policy` captures the source head, target head and common base. It compares all effective source edits against that base. The plan stores those three states and the original version of each reported key. An identical value on both sides is equivalent, even when each branch wrote it separately. A change made on only one side wins without conflict. Distinct edits on both sides conflict, including update versus deletion. The policy `reject` leaves a conflicting plan unable to publish. `source` and `target` resolve conflict keys in favor of one side.
 
 `PUBLISH request` applies the captured source edits using the chosen policy. If the target advances, publication returns `stale` and the operator can prepare a new request. Later source writes do not change the prepared edits. The WAL record binds the selected writes and their terminal receipt. Empty and target-only merges still receive a terminal receipt, and a target with zero merged writes keeps its previous head. Retrying publication returns that same receipt even after a restart or newer writes. Review orphaned requests using `PLAN` or `PLANS`, and retire a prepared request with `ABORT`. Merge previews hold at most 512 changed keys and 20 MiB of key and value payload.
+
+`CLOSE request` merges a prepared request into its target and retires the source branch in one durable step. The whole effect is a single WAL frame, so a crash leaves either both the merged writes and the branch removal, or neither; reopening and retrying `CLOSE` returns the same receipt. Unlike `PUBLISH`, `CLOSE` requires the source to be unchanged since `PREPARE`: if the source received commits in the meantime the close is refused with `stale`, the target is left alone and the new commits stay on the still-open source. A successful close releases only the branch name; previously sealed snapshots, held views and descendant branches keep reading their original versions.
 
 ## Files, maintenance and audit
 
@@ -74,4 +76,4 @@ cargo build --offline --locked --release --bin branchmortar
 python3 -B scripts/smoke.py --binary target/release/branchmortar
 ```
 
-The smoke program launches one daemon and two editing connections, keeps a stable reader, flushes two tables, exercises a conflict, compacts and restarts the daemon. The built-in fault control is available for a disposable store. For example, `--fault publish-synced:exit` causes a deliberate process exit after the terminal frame is synchronized and before the publishing client receives its response. `POINT:pause` emits a boundary marker and waits for a supervisor to stop the test process.
+The smoke program launches one daemon and two editing connections, keeps a stable reader, flushes two tables, exercises a conflict, compacts and restarts the daemon. The built-in fault control is available for a disposable store. For example, `--fault publish-synced:exit` causes a deliberate process exit after the terminal frame is synchronized and before the publishing client receives its response; `--fault close-synced:exit` does the same for a combined merge-and-close. `POINT:pause` emits a boundary marker and waits for a supervisor to stop the test process.

@@ -137,6 +137,10 @@ impl<'a> Session<'a> {
                 "published",
                 admin::receipt_fields(db.publish(&request)?),
             )),
+            Command::Close(request) => Ok(Reply::ok(
+                "closed",
+                admin::receipt_fields(db.close(&request)?),
+            )),
             Command::Abort(request) => Ok(seq("aborted", db.abort(&request)?)),
             Command::Flush => Ok(Reply::ok("flushed", [db.flush()?.to_string()])),
             Command::Compact => Ok(Reply::ok("compacted", [db.compact()?.to_string()])),

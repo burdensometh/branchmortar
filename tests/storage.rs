@@ -3,11 +3,13 @@ use std::io::Write;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Barrier};
+use std::time::Duration;
 
 use branchmortar::engine::{Options, ReadPoint};
 use branchmortar::graph::Root;
 use branchmortar::merge::{Disposition, Policy, Status};
 use branchmortar::tables::{Cell, Change, Range};
+use branchmortar::wire::Client;
 use branchmortar::{Database, Kind};
 
 struct Space(PathBuf);
@@ -365,4 +367,189 @@ fn exclusive_writer_and_nonexistent_id_do_not_mutate_the_wal() {
         db.get(&branch("reuse"), b"irrelevant").unwrap(),
         Cell::Missing
     );
+}
+
+#[test]
+fn close_merges_and_retires_source_atomically() {
+    let dir = Space::new();
+    let db = dir.open();
+    put(&db, "main", "shared", "base");
+    db.seal("main", "base").unwrap();
+    db.fork("base", "draft").unwrap();
+    put(&db, "draft", "shared", "draft-edit");
+    put(&db, "draft", "new", "landed");
+    put(&db, "main", "shared", "main-edit");
+    db.seal("draft", "draft-wip").unwrap();
+    db.prepare("land", "draft", "main", Policy::Source)
+        .unwrap();
+    let receipt = db.close("land").unwrap();
+    assert_eq!(receipt.writes, 2);
+    assert_eq!(receipt.target, 0);
+    assert_eq!(data(db.get(&branch("main"), b"shared").unwrap()), b"draft-edit");
+    assert_eq!(data(db.get(&branch("main"), b"new").unwrap()), b"landed");
+    assert_eq!(db.branch("draft").unwrap_err().kind(), Kind::Missing);
+    assert_eq!(
+        db.get(&branch("main"), b"shared")
+            .unwrap()
+            .stamp()
+            .unwrap()
+            .revision,
+        receipt.revision
+    );
+    assert_eq!(data(db.get(&snap("draft-wip"), b"shared").unwrap()), b"draft-edit");
+    let (pin, _) = db.pin(&snap("base")).unwrap();
+    assert_eq!(data(db.get_pinned(pin, b"shared").unwrap()), b"base");
+    assert_eq!(db.close("land").unwrap(), receipt);
+    assert_eq!(db.publish("land").unwrap(), receipt);
+    assert_eq!(db.plan("land").unwrap().status, Status::Closed(receipt));
+    assert_eq!(
+        db.abort("land").unwrap_err().kind(),
+        Kind::Stale
+    );
+    let frames = db.journal(0, 64).unwrap().frames;
+    assert_eq!(frames.iter().filter(|row| row.event == "close").count(), 1);
+    db.compact().unwrap();
+    db.clean().unwrap();
+    assert_eq!(data(db.get_pinned(pin, b"shared").unwrap()), b"base");
+    db.release(pin).unwrap();
+}
+
+#[test]
+fn close_rejects_a_moved_source_and_keeps_its_new_edits() {
+    let dir = Space::new();
+    let db = dir.open();
+    db.seal("main", "initial").unwrap();
+    db.fork("initial", "draft").unwrap();
+    put(&db, "draft", "key", "first");
+    db.prepare("land", "draft", "main", Policy::Source)
+        .unwrap();
+    put(&db, "draft", "key", "later");
+    assert_eq!(db.close("land").unwrap_err().kind(), Kind::Stale);
+    assert_eq!(db.get(&branch("main"), b"key").unwrap(), Cell::Missing);
+    assert!(db.branch("draft").is_ok());
+    assert_eq!(data(db.get(&branch("draft"), b"key").unwrap()), b"later");
+    db.abort("land").unwrap();
+    db.prepare("retry", "draft", "main", Policy::Source)
+        .unwrap();
+    let receipt = db.close("retry").unwrap();
+    assert_eq!(data(db.get(&branch("main"), b"key").unwrap()), b"later");
+    assert_eq!(receipt.writes, 1);
+    assert_eq!(db.branch("draft").unwrap_err().kind(), Kind::Missing);
+}
+
+#[test]
+fn close_survives_reopen_and_keeps_snapshots() {
+    let dir = Space::new();
+    let db = dir.open();
+    put(&db, "main", "doc", "base");
+    db.seal("main", "origin").unwrap();
+    db.fork("origin", "draft").unwrap();
+    put(&db, "draft", "doc", "field");
+    db.prepare("land", "draft", "main", Policy::Source)
+        .unwrap();
+    let receipt = db.close("land").unwrap();
+    db.flush().unwrap();
+    drop(db);
+    let db = dir.open();
+    assert_eq!(db.close("land").unwrap(), receipt);
+    assert_eq!(db.branch("draft").unwrap_err().kind(), Kind::Missing);
+    assert_eq!(data(db.get(&branch("main"), b"doc").unwrap()), b"field");
+    assert_eq!(data(db.get(&snap("origin"), b"doc").unwrap()), b"base");
+    assert_eq!(db.plan("land").unwrap().status, Status::Closed(receipt));
+    let audit = db.audit(&ReadPoint::Root(branch("main")), &range(8, None)).unwrap();
+    assert_eq!(audit.mismatches, 0);
+}
+
+#[test]
+fn close_after_synced_crash_applies_both_sides() {
+    let dir = Space::new();
+    let socket = dir.0.join("s");
+    let mut child = std::process::Command::new(env!("CARGO_BIN_EXE_branchmortar"))
+        .args([
+            "serve",
+            "--data",
+            dir.0.to_str().unwrap(),
+            "--socket",
+            socket.to_str().unwrap(),
+            "--fault",
+            "close-synced:exit",
+        ])
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .unwrap();
+    let receipt = drive_close(&socket);
+    let status = wait_bounded(&mut child, Duration::from_secs(10));
+    assert_eq!(status.code(), Some(86));
+    drop(child);
+    let db = dir.open();
+    let found = match db.plan("land").unwrap().status {
+        Status::Closed(receipt) => receipt,
+        other => panic!("a synced close frame must replay as closed, got {other:?}"),
+    };
+    assert_eq!(data(db.get(&branch("main"), b"doc").unwrap()), b"field");
+    assert_eq!(db.branch("draft").unwrap_err().kind(), Kind::Missing);
+    assert_eq!(db.close("land").unwrap(), found);
+    assert_eq!(db.publish("land").unwrap(), found);
+    if let Some(observed) = receipt {
+        assert_eq!(observed, found);
+    }
+}
+
+// Waits for a child to exit, killing it if it outlives the deadline so a
+// missed fault reports a failure instead of hanging the suite.
+fn wait_bounded(child: &mut std::process::Child, limit: Duration) -> std::process::ExitStatus {
+    let deadline = std::time::Instant::now() + limit;
+    loop {
+        if let Some(status) = child.try_wait().unwrap() {
+            return status;
+        }
+        if std::time::Instant::now() >= deadline {
+            let _ = child.kill();
+            return child.wait().unwrap();
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+// Drives `PREPARE` + `CLOSE` over the socket; the daemon exits (86) after the
+// close frame is synced, so the `CLOSE` reply usually does not arrive.
+fn drive_close(socket: &std::path::Path) -> Option<branchmortar::merge::Receipt> {
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    let mut client = loop {
+        match Client::connect(socket, Duration::from_secs(5)) {
+            Ok(client) => break client,
+            Err(_) if std::time::Instant::now() < deadline => {
+                std::thread::sleep(Duration::from_millis(10))
+            }
+            Err(err) => panic!("service socket did not become ready: {err}"),
+        }
+    };
+    for line in [
+        "PUT main 646f63 62617365",
+        "SEAL main origin",
+        "FORK origin draft",
+        "PUT draft 646f63 6669656c64",
+    ] {
+        let reply = client
+            .request(line)
+            .unwrap_or_else(|err| panic!("setup {line} failed: {err}"));
+        assert!(reply.is_ok(), "setup {line} failed: {:?}", reply.header());
+    }
+    let prepared = client
+        .request("PREPARE land draft main source")
+        .expect("prepare should succeed before the fault");
+    assert!(prepared.is_ok(), "PREPARE failed: {:?}", prepared.header());
+    let reply = client.request("CLOSE land").ok();
+    reply.and_then(|reply| {
+        if !reply.is_ok() {
+            return None;
+        }
+        let fields: Vec<_> = reply.header().split('\t').collect();
+        Some(branchmortar::merge::Receipt {
+            revision: fields.get(2)?.parse().ok()?,
+            target: fields.get(3)?.parse().ok()?,
+            writes: fields.get(4)?.parse().ok()?,
+        })
+    })
 }
