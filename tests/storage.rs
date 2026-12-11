@@ -366,3 +366,112 @@ fn exclusive_writer_and_nonexistent_id_do_not_mutate_the_wal() {
         Cell::Missing
     );
 }
+
+#[test]
+fn rename_keeps_identity_for_views_batches_and_merges() {
+    let dir = Space::new();
+    let db = dir.open();
+    put(&db, "main", "common", "base");
+    db.seal("main", "seed").unwrap();
+    let draft = db.fork("seed", "draft").unwrap();
+    put(&db, "draft", "edit", "change");
+    let main_id = db.branch("main").unwrap().id;
+    let (pin, _) = db.pin(&branch("draft")).unwrap();
+    db.prepare("review", "draft", "main", Policy::Source)
+        .unwrap();
+    let renamed = db.rename("draft", "feature").unwrap();
+    assert_eq!(renamed.id, draft.id);
+    assert_eq!(renamed.name, "feature");
+    let trunk = db.rename("main", "trunk").unwrap();
+    assert_eq!(trunk.id, main_id);
+    assert_eq!(db.branch("draft").unwrap_err().kind(), Kind::Missing);
+    assert_eq!(db.branch("main").unwrap_err().kind(), Kind::Missing);
+    assert_eq!(data(db.get_pinned(pin, b"edit").unwrap()), b"change");
+    let receipt = db.publish("review").unwrap();
+    assert_eq!(receipt.target, main_id);
+    assert_eq!(data(db.get(&branch("trunk"), b"edit").unwrap()), b"change");
+    db.release(pin).unwrap();
+    let recycled = db.fork("seed", "draft").unwrap();
+    assert_ne!(recycled.id, draft.id);
+    db.write_id(
+        draft.id,
+        vec![Change::put(b"in-flight".as_slice(), b"original".as_slice())],
+    )
+    .unwrap();
+    assert_eq!(
+        data(db.get(&branch("feature"), b"in-flight").unwrap()),
+        b"original"
+    );
+    assert_eq!(
+        db.get(&branch("draft"), b"in-flight").unwrap(),
+        Cell::Missing
+    );
+    put(&db, "draft", "recycled", "new");
+    assert_eq!(
+        db.get(&branch("feature"), b"recycled").unwrap(),
+        Cell::Missing
+    );
+    assert_eq!(
+        data(db.get(&branch("draft"), b"recycled").unwrap()),
+        b"new"
+    );
+}
+
+#[test]
+fn rename_to_an_occupied_name_keeps_both_branches() {
+    let dir = Space::new();
+    let db = dir.open();
+    put(&db, "main", "key", "base");
+    db.seal("main", "seed").unwrap();
+    db.fork("seed", "alpha").unwrap();
+    db.fork("seed", "beta").unwrap();
+    put(&db, "alpha", "key", "edit");
+    let revision = db.stats().unwrap().revision;
+    let denied = db.rename("alpha", "beta").unwrap_err();
+    assert_eq!(denied.kind(), Kind::Exists);
+    assert_eq!(db.stats().unwrap().revision, revision);
+    assert_eq!(data(db.get(&branch("alpha"), b"key").unwrap()), b"edit");
+    assert_eq!(data(db.get(&branch("beta"), b"key").unwrap()), b"base");
+    let same = db.rename("alpha", "alpha").unwrap();
+    assert_eq!(same.name, "alpha");
+    assert_eq!(db.stats().unwrap().revision, revision);
+    assert_eq!(
+        db.rename("alpha", "bad name").unwrap_err().kind(),
+        Kind::Invalid
+    );
+    assert_eq!(db.rename("ghost", "new").unwrap_err().kind(), Kind::Missing);
+    assert_eq!(db.branch("alpha").unwrap().name, "alpha");
+    assert_eq!(db.branch("beta").unwrap().name, "beta");
+}
+
+#[test]
+fn renamed_versions_and_merge_receipts_survive_reopen() {
+    let dir = Space::new();
+    let db = dir.open();
+    put(&db, "main", "doc", "base");
+    db.seal("main", "seed").unwrap();
+    let draft = db.fork("seed", "draft").unwrap();
+    put(&db, "draft", "doc", "edit");
+    db.prepare("review", "draft", "main", Policy::Source)
+        .unwrap();
+    db.rename("draft", "feature").unwrap();
+    db.rename("main", "trunk").unwrap();
+    db.flush().unwrap();
+    drop(db);
+    let db = dir.open();
+    assert_eq!(db.branch("trunk").unwrap().id, 0);
+    assert_eq!(db.branch("feature").unwrap().id, draft.id);
+    let receipt = db.publish("review").unwrap();
+    assert_eq!(data(db.get(&branch("trunk"), b"doc").unwrap()), b"edit");
+    assert_eq!(data(db.get(&snap("seed"), b"doc").unwrap()), b"base");
+    drop(db);
+    let db = dir.open();
+    assert_eq!(db.publish("review").unwrap(), receipt);
+    assert_eq!(data(db.get(&branch("trunk"), b"doc").unwrap()), b"edit");
+    assert_eq!(
+        db.plan("review").unwrap().status,
+        Status::Published(receipt)
+    );
+    let frames = db.journal(0, 64).unwrap().frames;
+    assert_eq!(frames.iter().filter(|row| row.event == "rename").count(), 2);
+}

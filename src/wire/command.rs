@@ -33,6 +33,10 @@ pub enum Command {
     Freeze(String),
     DropBranch(String),
     DropSnapshot(String),
+    Rename {
+        branch: String,
+        name: String,
+    },
     Branches,
     Snapshots,
     View(Subject),
@@ -100,6 +104,10 @@ impl Command {
             ("FREEZE", [branch]) => Self::Freeze((*branch).to_owned()),
             ("DROP-BRANCH", [branch]) => Self::DropBranch((*branch).to_owned()),
             ("DROP-SNAPSHOT", [name]) => Self::DropSnapshot((*name).to_owned()),
+            ("RENAME", [branch, name]) => Self::Rename {
+                branch: (*branch).to_owned(),
+                name: (*name).to_owned(),
+            },
             ("BRANCHES", []) => Self::Branches,
             ("SNAPSHOTS", []) => Self::Snapshots,
             ("VIEW", [subject]) => Self::View(Subject::parse(subject)?),

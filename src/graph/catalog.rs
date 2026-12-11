@@ -231,6 +231,32 @@ impl Graph {
         Ok(())
     }
 
+    pub fn check_rename(&self, id: BranchId, name: &str) -> Result<()> {
+        self.branch_by_id(id)?;
+        label(name)?;
+        if self.names.get(name).is_some_and(|owner| *owner != id) {
+            return Err(Error::new(
+                Kind::Exists,
+                format!("branch {name} already exists"),
+            ));
+        }
+        Ok(())
+    }
+
+    pub fn rename(&mut self, id: BranchId, name: &str) -> Result<()> {
+        self.check_rename(id, name)?;
+        let branch = self
+            .branches
+            .get_mut(&id)
+            .ok_or_else(|| Error::corrupt("rename lost its branch"))?;
+        if branch.name != name {
+            self.names.remove(&branch.name);
+            self.names.insert(name.to_owned(), id);
+            branch.name = name.to_owned();
+        }
+        Ok(())
+    }
+
     pub fn advance(&mut self, id: BranchId, revision: Revision) -> Result<()> {
         let view = self.require_writable(id)?.view.advance(revision)?;
         let branch = self

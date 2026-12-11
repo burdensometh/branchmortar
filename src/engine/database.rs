@@ -169,6 +169,23 @@ impl Database {
         state.commit(event, &self.gate)
     }
 
+    pub fn rename(&self, branch: &str, name: &str) -> Result<Branch> {
+        let mut state = self.write_state()?;
+        let id = state.catalog.graph.branch(branch)?.id;
+        state.catalog.graph.check_rename(id, name)?;
+        if state.catalog.graph.branch_by_id(id)?.name == name {
+            return Ok(state.catalog.graph.branch_by_id(id)?.clone());
+        }
+        state.commit(
+            Event::Rename {
+                branch: id,
+                name: name.to_owned(),
+            },
+            &self.gate,
+        )?;
+        Ok(state.catalog.graph.branch_by_id(id)?.clone())
+    }
+
     pub fn drop_snapshot(&self, name: &str) -> Result<Revision> {
         let mut state = self.write_state()?;
         state.catalog.graph.snapshot(name)?;

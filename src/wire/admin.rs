@@ -279,6 +279,7 @@ pub fn help() -> Result<Reply> {
         "SEAL BRANCH SNAPSHOT",
         "FORK SNAPSHOT BRANCH",
         "FREEZE BRANCH",
+        "RENAME BRANCH NAME",
         "DROP-BRANCH BRANCH",
         "DROP-SNAPSHOT SNAPSHOT",
         "PUT BRANCH KEY VALUE",

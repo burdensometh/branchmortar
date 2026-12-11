@@ -150,16 +150,38 @@ def run(binary, room):
             reader.ask(f"RELEASE {hold}")
             print(f"pid={original_pid} writers={main_seq},{edit_seq} merge={receipt[2]} retained={artifacts[1][1]}")
 
+            reader.ask("BEGIN main")
+            reader.ask(f"SET {hx('in-flight')} {hx('staged')}")
+            renamed = reader.ask("RENAME main prime")[0]
+            assert renamed[2:4] == ["prime", "0"], renamed
+            reader.ask("COMMIT")
+            assert get(reader, "branch:prime", "in-flight")[-1] == hx("staged")
+            reader.ask(f"GET branch:main {hx('in-flight')}", failure="missing")
+            recycled = reader.ask("FORK base main")[0]
+            assert recycled[2] == "main" and recycled[3] != "0", recycled
+            assert get(reader, "branch:main", "in-flight")[0] == "missing"
+            reader.ask(f"PUT main {hx('recycled')} {hx('yes')}")
+            assert get(reader, "branch:prime", "recycled")[0] == "missing"
+            reader.ask("RENAME main prime", failure="exists")
+            assert get(reader, "branch:main", "recycled")[-1] == hx("yes")
+            assert get(reader, "branch:prime", "in-flight")[-1] == hx("staged")
+            print(f"renamed main->prime recycled-main={recycled[3]}")
+
         server.stop(unclean=True)
         server.start()
         with Client(server.socket) as reader:
             assert reader.ask("PUBLISH publish")[0] == receipt
-            assert get(reader, "branch:main", "new")[-1] == hx("edit")
-            assert get(reader, "branch:main", "tail")[-1] == hx("still writing")
+            assert get(reader, "branch:prime", "new")[-1] == hx("edit")
+            assert get(reader, "branch:prime", "tail")[-1] == hx("still writing")
             assert get(reader, "snapshot:base", "common")[-1] == hx("base")
-            assert get(reader, "branch:main", "equal")[-1] == "~"
+            assert get(reader, "branch:prime", "equal")[-1] == "~"
+            assert get(reader, "branch:prime", "in-flight")[-1] == hx("staged")
+            assert get(reader, "branch:main", "recycled")[-1] == hx("yes")
+            assert get(reader, "branch:main", "common")[-1] == hx("base")
+            assert get(reader, "branch:main", "new")[0] == "missing"
+            assert get(reader, "branch:prime", "recycled")[0] == "missing"
             assert [row[1] for row in reader.ask("WAL 0 64")[1:] if row[2] == "publish"] == [receipt[2]]
-            assert reader.ask("AUDIT branch:main - -")[0][-1] == "0"
+            assert reader.ask("AUDIT branch:prime - -")[0][-1] == "0"
             archive_roundtrip(binary, server, room)
             print(f"reopened pid={server.process.pid} single publish frame={receipt[2]}")
     finally:

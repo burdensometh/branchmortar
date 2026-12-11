@@ -41,7 +41,7 @@ Every committed data change belongs to `(branch ID, key, revision)`. A batch sta
 
 A view looks at its own branch up to a fixed revision and then walks its immutable ancestor layers. The first stored version wins. `GET` distinguishes `missing`, a `deleted` tombstone and a `value` with its physical origin. Writing the empty value creates a live key. `TRACE` reports the version visible in each ancestor layer and marks the winning layer. `SCAN` walks ordered keys over a half-open interval with an exclusive continuation key, using `-` for an omitted bound or cursor. `DIFF` compares two views by either content or exact revision. Use named snapshots or one connection with `HOLD` for stable pagination while writers continue.
 
-`FREEZE` makes a branch read-only and leaves its parent writable. `DROP-SNAPSHOT` releases a name. `DROP-BRANCH` releases a branch name, while descendants and independent snapshots keep their own views. Reusing a name creates a distinct branch ID. The main branch is always ID zero.
+`FREEZE` makes a branch read-only and leaves its parent writable. `RENAME` gives a branch a new name without changing its identity: prepared merges, held views and staged batches keep referring to the branch, and the old name is immediately free for a distinct new branch. Renaming to a name another branch holds fails and leaves both branches untouched. `DROP-SNAPSHOT` releases a name. `DROP-BRANCH` releases a branch name, while descendants and independent snapshots keep their own views. Reusing a name creates a distinct branch ID. The main branch is always ID zero.
 
 ## Reviewing and publishing a merge
 

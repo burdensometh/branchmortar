@@ -26,6 +26,10 @@ pub enum Event {
     DropBranch {
         branch: BranchId,
     },
+    Rename {
+        branch: BranchId,
+        name: String,
+    },
     Prepare {
         request: String,
         plan: Plan,
@@ -49,6 +53,7 @@ impl Event {
             Self::Freeze { .. } => "freeze",
             Self::DropSnapshot { .. } => "drop-snapshot",
             Self::DropBranch { .. } => "drop-branch",
+            Self::Rename { .. } => "rename",
             Self::Prepare { .. } => "prepare",
             Self::Publish { .. } => "publish",
             Self::Abort { .. } => "abort",
@@ -83,6 +88,11 @@ impl Event {
             Self::DropBranch { branch } => {
                 encoder.u8(6);
                 encoder.u64(*branch);
+            }
+            Self::Rename { branch, name } => {
+                encoder.u8(10);
+                encoder.u64(*branch);
+                encoder.string(name)?;
             }
             Self::Prepare { request, plan } => {
                 encoder.u8(7);
@@ -129,6 +139,10 @@ impl Event {
             }),
             6 => Ok(Self::DropBranch {
                 branch: decoder.u64()?,
+            }),
+            10 => Ok(Self::Rename {
+                branch: decoder.u64()?,
+                name: decode_label(decoder)?,
             }),
             7 => Ok(Self::Prepare {
                 request: decode_label(decoder)?,
