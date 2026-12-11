@@ -3,6 +3,7 @@ use std::sync::{RwLock, RwLockReadGuard, RwLockWriteGuard};
 
 use crate::disk::{label, validate_root, DirectoryLock, Error, Kind, Result};
 use crate::graph::{Branch, BranchId, Revision, Root, Snapshot, View};
+use crate::import::{ImportKey, ImportSummary};
 use crate::journal::{Event, FrameInfo, Journal, Replay};
 use crate::merge::{Decision, Plan, PlanRecord, Policy, Receipt, Status};
 use crate::tables::{
@@ -180,6 +181,138 @@ impl Database {
         )
     }
 
+    /// Imports a sealed archive as a new snapshot. The archive is fully
+    /// validated before any frame is written, foreign branch identities are
+    /// remapped onto fresh local revisions, and nothing becomes visible until a
+    /// final seal frame is durable. A crash before that seal leaves only
+    /// unreachable frames, so a reopen can never expose a partial snapshot.
+    pub fn import_archive(
+        &self,
+        path: &std::path::Path,
+        name: Option<&str>,
+    ) -> Result<ImportSummary> {
+        let (scan, rows) = crate::archive::read_archive(path)?;
+        let requested = name.unwrap_or(&scan.name).to_owned();
+        label(&requested)?;
+        let key = ImportKey::new(&scan.name, scan.summary.digest)?;
+        let mut state = self.write_state()?;
+        // An identical archive may already have been imported to completion.
+        // Returning the existing snapshot makes a retried import idempotent even
+        // if the first run crashed after sealing.
+        if let Some(record) = state.catalog.imports.by_key(&key) {
+            return Ok(ImportSummary::from_record(record));
+        }
+        // Local snapshots are never overwritten: a colliding name gets a
+        // deterministic suffix so both the local object and the import survive.
+        let name = crate::graph::free_snapshot_name(&state.catalog.graph, &requested)?;
+        state.writable()?;
+
+        let mut local: Vec<(BranchId, Revision)> = Vec::with_capacity(scan.view.layers().len());
+        for (position, source) in scan.view.layers().iter().rev().enumerate() {
+            let event = if position == 0 {
+                Event::ImportOpen {
+                    key: key.clone(),
+                    name: name.clone(),
+                    source_name: scan.name.clone(),
+                    source_view: scan.view.clone(),
+                    rows: scan.summary.rows,
+                    deleted: scan.summary.deleted,
+                    payload: scan.summary.payload,
+                    digest: scan.summary.digest,
+                    source_branch: source.branch,
+                    source_through: source.through,
+                }
+            } else {
+                Event::ImportLayer {
+                    batch: local[0].1,
+                    source_branch: source.branch,
+                    source_through: source.through,
+                }
+            };
+            let id = state.commit(event, &self.gate)?;
+            local.push((source.branch, id));
+        }
+        let batch = local
+            .first()
+            .map(|(_, id)| *id)
+            .ok_or_else(|| Error::corrupt("import view has no layers"))?;
+        let mut targets = std::collections::BTreeMap::new();
+        for (source, id) in local {
+            targets.insert(source, id);
+        }
+
+        // Write each layer's visible rows in ascending local revision order so a
+        // deeper layer always precedes the layer that shadows it.
+        for source in scan.view.layers().iter().rev() {
+            let branch = *targets
+                .get(&source.branch)
+                .ok_or_else(|| Error::corrupt("import lost a layer target"))?;
+            let mut groups: std::collections::BTreeMap<Revision, Vec<Change>> =
+                std::collections::BTreeMap::new();
+            for row in &rows {
+                let stamp = row
+                    .cell
+                    .stamp()
+                    .ok_or_else(|| Error::corrupt("import row lost its stamp"))?;
+                if stamp.branch != source.branch || stamp.revision > source.through {
+                    continue;
+                }
+                groups
+                    .entry(stamp.revision)
+                    .or_default()
+                    .push(row.cell.as_change(&row.key).ok_or_else(|| {
+                        Error::corrupt("import row has no recorded presence")
+                    })?);
+            }
+            for (source_revision, mut changes) in groups {
+                changes.sort_unstable_by(|left, right| left.key.cmp(&right.key));
+                for chunk in changes.chunks(MAX_BATCH) {
+                    state.commit(
+                        Event::ImportRow {
+                            batch,
+                            branch,
+                            source_revision,
+                            changes: chunk.to_vec(),
+                        },
+                        &self.gate,
+                    )?;
+                }
+            }
+        }
+
+        let slots = state
+            .catalog
+            .imports
+            .pending
+            .order(batch)
+            .ok_or_else(|| Error::corrupt("import lost its batch before sealing"))?;
+        let view = crate::import::assemble_view(&slots)?;
+        state.commit(
+            Event::ImportSeal {
+                batch,
+                view,
+                slots,
+            },
+            &self.gate,
+        )?;
+        let record = state
+            .catalog
+            .imports
+            .by_name(&name)
+            .ok_or_else(|| Error::corrupt("import seal did not publish a snapshot"))?;
+        Ok(ImportSummary::from_record(record))
+    }
+
+    pub fn imports(&self) -> Result<Vec<ImportSummary>> {
+        Ok(self
+            .read_state()?
+            .catalog
+            .imports
+            .records()
+            .map(ImportSummary::from_record)
+            .collect())
+    }
+
     pub fn write(&self, name: &str, changes: Vec<Change>) -> Result<Revision> {
         let mut state = self.write_state()?;
         let id = state.catalog.graph.branch(name)?.id;
@@ -213,17 +346,31 @@ impl Database {
         Ok(self.read_state()?.catalog.graph.view(root)?.clone())
     }
 
+    /// Reports an imported snapshot in the source archive's identities; other
+    /// views are returned unchanged.
+    pub fn translate_view(&self, view: &View) -> View {
+        match self.read_state() {
+            Ok(state) => state.catalog.imports.translate_view(view),
+            Err(_) => view.clone(),
+        }
+    }
+
     pub fn get(&self, root: &Root, key: &[u8]) -> Result<Cell> {
         check_key(key)?;
         let state = self.read_state()?;
         let view = state.catalog.graph.view(root)?;
-        Ok(state.history.get(view, key))
+        let cell = state.history.get(view, key);
+        Ok(state.catalog.imports.translate_cell(view, &cell))
     }
 
     pub fn scan(&self, root: &Root, range: &Range) -> Result<Page> {
         let state = self.read_state()?;
         let view = state.catalog.graph.view(root)?;
-        state.history.scan(view, range)
+        let mut page = state.history.scan(view, range)?;
+        for row in &mut page.rows {
+            row.cell = state.catalog.imports.translate_cell(view, &row.cell);
+        }
+        Ok(page)
     }
 
     pub fn pin(&self, root: &Root) -> Result<(Pin, View)> {
@@ -240,12 +387,19 @@ impl Database {
     pub fn get_pinned(&self, pin: Pin, key: &[u8]) -> Result<Cell> {
         check_key(key)?;
         let state = self.read_state()?;
-        Ok(state.history.get(state.pins.get(pin)?, key))
+        let view = state.pins.get(pin)?;
+        let cell = state.history.get(view, key);
+        Ok(state.catalog.imports.translate_cell(view, &cell))
     }
 
     pub fn scan_pinned(&self, pin: Pin, range: &Range) -> Result<Page> {
         let state = self.read_state()?;
-        state.history.scan(state.pins.get(pin)?, range)
+        let view = state.pins.get(pin)?;
+        let mut page = state.history.scan(view, range)?;
+        for row in &mut page.rows {
+            row.cell = state.catalog.imports.translate_cell(view, &row.cell);
+        }
+        Ok(page)
     }
 
     pub fn release(&self, pin: Pin) -> Result<()> {

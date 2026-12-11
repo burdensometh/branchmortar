@@ -1,9 +1,9 @@
 use crate::disk::{label, Result};
 use crate::engine::{Database, ReadPoint};
 use crate::graph::{Branch, Snapshot};
+use crate::import::ImportSummary;
 use crate::merge::{PlanRecord, Receipt, Status};
 use crate::tables::{Artifact, Range, Stamp};
-
 use super::protocol::{hex, Reply};
 use super::read;
 
@@ -69,9 +69,22 @@ pub fn snapshots(db: &Database) -> Result<Reply> {
     let snapshots = db.snapshots()?;
     let mut reply = Reply::ok("snapshots", [snapshots.len().to_string()]);
     for snapshot in snapshots {
-        reply.row("snapshot", snapshot_fields(&snapshot))?;
+        let view = db.translate_view(&snapshot.view);
+        let translated = branchmortar_view(&snapshot, &view);
+        reply.row("snapshot", translated)?;
     }
     Ok(reply)
+}
+
+fn branchmortar_view(snapshot: &Snapshot, view: &crate::graph::View) -> [String; 5] {
+    let layer = view.head();
+    [
+        snapshot.name.clone(),
+        snapshot.made_at.to_string(),
+        layer.branch.to_string(),
+        layer.through.to_string(),
+        view.layers().len().to_string(),
+    ]
 }
 
 pub fn receipt_fields(receipt: Receipt) -> [String; 3] {
@@ -187,6 +200,32 @@ pub fn check(db: &Database) -> Result<Reply> {
     ))
 }
 
+fn import_fields(summary: &ImportSummary) -> [String; 8] {
+    [
+        summary.name.clone(),
+        summary.source_name.clone(),
+        summary.made_at.to_string(),
+        summary.head.branch.to_string(),
+        summary.head.through.to_string(),
+        summary.rows.to_string(),
+        summary.deleted.to_string(),
+        format!("{:08x}", summary.digest),
+    ]
+}
+
+pub fn imported(summary: &ImportSummary) -> Reply {
+    Reply::ok("imported", import_fields(summary))
+}
+
+pub fn imports(db: &Database) -> Result<Reply> {
+    let records = db.imports()?;
+    let mut reply = Reply::ok("imports", [records.len().to_string()]);
+    for record in records {
+        reply.row("import", import_fields(&record))?;
+    }
+    Ok(reply)
+}
+
 pub fn wal(db: &Database, after: u64, limit: usize) -> Result<Reply> {
     let log = db.journal(after, limit)?;
     let next = if log.more {
@@ -299,6 +338,8 @@ pub fn help() -> Result<Reply> {
         "CLEAN",
         "ARTIFACTS",
         "CHECK",
+        "IMPORT FILE [SNAPSHOT]",
+        "IMPORTS",
         "WAL AFTER LIMIT",
         "AUDIT SUBJECT START END",
         "BYE",

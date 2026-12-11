@@ -7,7 +7,7 @@ use std::sync::{Arc, Barrier};
 use branchmortar::engine::{Options, ReadPoint};
 use branchmortar::graph::Root;
 use branchmortar::merge::{Disposition, Policy, Status};
-use branchmortar::tables::{Cell, Change, Range};
+use branchmortar::tables::{Cell, Change, Range, Stamp};
 use branchmortar::{Database, Kind};
 
 struct Space(PathBuf);
@@ -365,4 +365,207 @@ fn exclusive_writer_and_nonexistent_id_do_not_mutate_the_wal() {
         db.get(&branch("reuse"), b"irrelevant").unwrap(),
         Cell::Missing
     );
+}
+
+fn write_archive(path: &std::path::Path, name: &str, view: &branchmortar::graph::View, rows: &[(&str, branchmortar::tables::Cell)]) {
+    use branchmortar::archive::{ArchiveRow, ArchiveSummary, MAX_FRAME};
+    use branchmortar::disk::checksum;
+    use branchmortar::disk::Encoder;
+    use std::io::Write;
+    let mut file = fs::File::create(path).unwrap();
+    file.write_all(b"BMARC001").unwrap();
+    let mut summary = ArchiveSummary::start();
+    let mut previous: Option<Vec<u8>> = None;
+    let mut header = Encoder::new();
+    header.string(name).unwrap();
+    view.encode(&mut header).unwrap();
+    let mut frame = |tag: u8, body: &[u8]| {
+        let mut payload = vec![tag];
+        payload.extend_from_slice(body);
+        assert!(payload.len() <= MAX_FRAME);
+        file.write_all(&(payload.len() as u32).to_le_bytes()).unwrap();
+        file.write_all(&payload).unwrap();
+        let crc = checksum(&payload);
+        file.write_all(&crc.to_le_bytes()).unwrap();
+        crc
+    };
+    frame(b'H', &header.finish());
+    for (key, cell) in rows {
+        let row = ArchiveRow {
+            key: key.as_bytes().to_vec(),
+            cell: cell.clone(),
+        };
+        row.validate(view, previous.as_deref()).unwrap();
+        let crc = frame(b'R', &row.encode().unwrap());
+        summary.account(&row, crc).unwrap();
+        previous = Some(row.key);
+    }
+    frame(b'T', &summary.trailer());
+}
+
+#[test]
+fn import_remaps_foreign_ids_preserves_local_objects_and_forks() {
+
+    let source = Space::new();
+    let source_db = source.open();
+    put(&source_db, "main", "a", "one");
+    put(&source_db, "main", "empty", "");
+    source_db.seal("main", "base").unwrap();
+    source_db.fork("base", "child").unwrap();
+    put(&source_db, "child", "b", "two");
+    source_db
+        .write("child", vec![Change::delete(b"a".as_slice())])
+        .unwrap();
+    source_db.seal("child", "deep").unwrap();
+    let view = source_db.view(&snap("deep")).unwrap();
+    let rows = source_db.scan(&snap("deep"), &range(64, None)).unwrap();
+
+    let target = Space::new();
+    let db = target.open();
+    put(&db, "main", "a", "local");
+    db.seal("main", "deep").unwrap();
+    db.fork("deep", "child").unwrap();
+    put(&db, "child", "local-only", "keep");
+    db.seal("child", "local-deep").unwrap();
+
+    // Build an archive from the source snapshot.
+    let archive = target.0.join("deep.bma");
+    let mut cells = Vec::new();
+    for row in &rows.rows {
+        let key = String::from_utf8(row.key.clone()).unwrap();
+        cells.push((key, row.cell.clone()));
+    }
+    let pairs: Vec<(&str, Cell)> = cells.iter().map(|(k, c)| (k.as_str(), c.clone())).collect();
+    write_archive(&archive, "deep", &view, &pairs);
+
+    let summary = db.import_archive(&archive, None).unwrap();
+    assert_eq!(summary.name, "deep-1");
+    assert_eq!(summary.rows, 3);
+    // Local snapshot with the same name survives untouched.
+    assert_eq!(data(db.get(&snap("deep"), b"a").unwrap()), b"local");
+    assert_eq!(
+        data(db.get(&branch("child"), b"local-only").unwrap()),
+        b"keep"
+    );
+    // Imported rows keep their three states and source provenance.
+    assert!(matches!(
+        db.get(&snap("deep-1"), b"a").unwrap(),
+        Cell::Deleted { .. }
+    ));
+    let empty = db.get(&snap("deep-1"), b"empty").unwrap();
+    assert!(matches!(&empty, Cell::Value { bytes, .. } if bytes.is_empty()));
+    let two = db.get(&snap("deep-1"), b"b").unwrap();
+    let Cell::Value { stamp, bytes } = two else {
+        panic!("expected value");
+    };
+    assert_eq!(bytes, b"two");
+    // The derived branch tag differs from the local one.
+    assert!(stamp.branch != 0);
+
+    // The imported snapshot can be forked and read.
+    db.fork("deep-1", "derived").unwrap();
+    assert!(matches!(
+        db.get(&branch("derived"), b"a").unwrap(),
+        Cell::Deleted { .. }
+    ));
+    assert_eq!(
+        data(db.get(&branch("derived"), b"b").unwrap()),
+        b"two"
+    );
+
+    // A retried import is idempotent.
+    let again = db.import_archive(&archive, None).unwrap();
+    assert_eq!(again.name, "deep-1");
+    assert_eq!(db.imports().unwrap().len(), 1);
+
+    // Local branch still intact after import.
+    assert_eq!(data(db.get(&branch("child"), b"local-only").unwrap()), b"keep");
+}
+
+#[test]
+fn import_rejects_damaged_archive_without_writing() {
+    use branchmortar::tables::Cell;
+    let source = Space::new();
+    let db = source.open();
+    put(&db, "main", "k", "v");
+    db.seal("main", "s").unwrap();
+    let view = db.view(&snap("s")).unwrap();
+    let archive = source.0.join("s.bma");
+    write_archive(&archive, "s", &view, &[("k", Cell::Value { stamp: Stamp { branch: 0, revision: 1 }, bytes: b"v".to_vec() })]);
+    let bytes = fs::read(&archive).unwrap();
+    // Flip a byte in the trailing frame: the checksum must reject it.
+    let mut damaged = bytes.clone();
+    let last = damaged.len() - 1;
+    damaged[last] ^= 0x40;
+    let damaged_path = source.0.join("damaged.bma");
+    fs::write(&damaged_path, &damaged).unwrap();
+
+    let target = Space::new();
+    let db = target.open();
+    assert_eq!(
+        db.import_archive(&damaged_path, None).err().unwrap().kind(),
+        Kind::Corrupt
+    );
+    assert!(db.imports().unwrap().is_empty());
+    assert!(db.snapshots().unwrap().is_empty());
+    assert_eq!(db.stats().unwrap().revision, 0);
+}
+
+#[test]
+fn import_before_seal_replays_as_no_snapshot() {
+    use branchmortar::tables::Cell;
+    let source = Space::new();
+    let db = source.open();
+    put(&db, "main", "k", "v");
+    db.seal("main", "s").unwrap();
+    let view = db.view(&snap("s")).unwrap();
+    let archive = source.0.join("s.bma");
+    write_archive(
+        &archive,
+        "s",
+        &view,
+        &[(
+            "k",
+            Cell::Value {
+                stamp: Stamp {
+                    branch: 0,
+                    revision: 1,
+                },
+                bytes: b"v".to_vec(),
+            },
+        )],
+    );
+
+    let target = Space::new();
+    let db = target.open();
+    db.import_archive(&archive, None).unwrap();
+    drop(db);
+
+    // Truncate the WAL just before the import-seal frame to model a crash.
+    let path = target.0.join("journal.wal");
+    let wal = fs::read(&path).unwrap();
+    // A frame is BMFR + u32 body size + body + u32 checksum; the event tag is
+    // the body's first byte.
+    let mut offset = 8;
+    let mut seal = None;
+    while offset + 12 <= wal.len() {
+        let size = u32::from_le_bytes(wal[offset + 4..offset + 8].try_into().unwrap()) as usize;
+        // body = u64 WAL revision, then tag, then payload.
+        let body = &wal[offset + 8..offset + 8 + size];
+        if body[8] == 13 {
+            seal = Some(offset);
+            break;
+        }
+        offset += size + 12;
+    }
+    let seal = seal.expect("import seal frame");
+    fs::write(&path, &wal[..seal]).unwrap();
+
+    let db = target.open();
+    assert!(db.snapshots().unwrap().is_empty());
+    assert!(db.imports().unwrap().is_empty());
+    // A clean retry completes the import normally.
+    let summary = db.import_archive(&archive, None).unwrap();
+    assert_eq!(summary.name, "s");
+    assert_eq!(data(db.get(&snap("s"), b"k").unwrap()), b"v");
 }

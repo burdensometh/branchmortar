@@ -79,7 +79,7 @@ impl<'a> Session<'a> {
                     ReadPoint::Root(root) => db.view(&root)?,
                     ReadPoint::Held(pin) => db.pinned_view(pin)?,
                 };
-                read::view(&view)
+                read::view(&db.translate_view(&view))
             }
             Command::Get(subject, key) => {
                 let cell = match self.point(subject)? {
@@ -104,7 +104,7 @@ impl<'a> Session<'a> {
                     "held",
                     [pin.0.to_string()]
                         .into_iter()
-                        .chain(read::properties(&view)),
+                        .chain(read::properties(&db.translate_view(&view))),
                 ))
             }
             Command::Release(ticket) => {
@@ -143,6 +143,10 @@ impl<'a> Session<'a> {
             Command::Clean => admin::artifacts("cleaned", db.clean()?),
             Command::Artifacts => admin::artifacts("artifacts", db.artifacts()?),
             Command::Check => admin::check(db),
+            Command::Import { path, name } => Ok(admin::imported(
+                &db.import_archive(std::path::Path::new(&path), name.as_deref())?,
+            )),
+            Command::Imports => admin::imports(db),
             Command::Wal { after, limit } => admin::wal(db, after, limit),
             Command::Help => admin::help(),
             Command::Bye => Ok(Reply::ok("bye", [])),

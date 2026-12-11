@@ -161,6 +161,7 @@ def run(binary, room):
             assert [row[1] for row in reader.ask("WAL 0 64")[1:] if row[2] == "publish"] == [receipt[2]]
             assert reader.ask("AUDIT branch:main - -")[0][-1] == "0"
             archive_roundtrip(binary, server, room)
+            import_roundtrip(binary, server, room)
             print(f"reopened pid={server.process.pid} single publish frame={receipt[2]}")
     finally:
         server.stop()
@@ -185,6 +186,35 @@ def archive_roundtrip(binary, server, room):
         [str(binary), "archive-check", str(damaged)], timeout=10, capture_output=True,
     )
     assert refused.returncode == 1 and b"checksum mismatch" in refused.stderr
+
+
+def import_roundtrip(binary, server, room):
+    """Import the same archive twice and fork the resulting snapshot."""
+    destination = room / "imported.bma"
+    subprocess.check_output(
+        [str(binary), "export", str(server.socket), "base", str(destination)],
+        timeout=10,
+    )
+    imported = subprocess.check_output(
+        [str(binary), "import", str(server.socket), str(destination)],
+        timeout=10, text=True,
+    ).strip().split("\t")
+    assert imported[0] == "OK" and imported[1] == "imported", imported
+    name = imported[2]
+    # The target already has a snapshot called "base", so the import is renamed.
+    assert name == "base-1", imported
+    with Client(server.socket) as client:
+        assert get(client, f"snapshot:{name}", "common")[-1] == hx("base")
+        assert get(client, "snapshot:base", "common")[-1] == hx("base")
+        assert client.ask(f"FORK {name} imported-child")[0][1] == "forked"
+        assert get(client, "branch:imported-child", "common")[-1] == hx("base")
+        # A retried import returns the same snapshot without duplicating it.
+        again = subprocess.check_output(
+            [str(binary), "import", str(server.socket), str(destination)],
+            timeout=10, text=True,
+        ).strip().split("\t")
+        assert again[2] == name, again
+        assert len(client.ask("IMPORTS")[1:]) == 1
 
 
 def main():

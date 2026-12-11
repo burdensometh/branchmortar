@@ -7,6 +7,28 @@ use super::{BranchId, Revision, View, MAX_DEPTH};
 pub const MAIN: &str = "main";
 const MAX_BRANCHES: usize = 4096;
 const MAX_SNAPSHOTS: usize = 8192;
+const MAX_LABEL: usize = 64;
+
+/// Picks a snapshot name that is free in this catalog. A colliding name keeps
+/// the original and gains a numeric suffix, which lets an import coexist with a
+/// local snapshot of the same name without overwriting anything.
+pub fn free_snapshot_name(graph: &Graph, requested: &str) -> Result<String> {
+    label(requested)?;
+    if !graph.snapshots.contains_key(requested) {
+        return Ok(requested.to_owned());
+    }
+    for index in 1..=u32::MAX {
+        let suffix = format!("-{index}");
+        let keep = MAX_LABEL.saturating_sub(suffix.len());
+        let base = &requested[..requested.len().min(keep)];
+        let candidate = format!("{base}{suffix}");
+        label(&candidate)?;
+        if !graph.snapshots.contains_key(&candidate) {
+            return Ok(candidate);
+        }
+    }
+    Err(Error::limit("could not find a free imported snapshot name"))
+}
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct Branch {
@@ -104,6 +126,20 @@ impl Graph {
         self.branches.values()
     }
 
+    pub fn check_snapshot_name(&self, name: &str) -> Result<()> {
+        label(name)?;
+        if self.snapshots.contains_key(name) {
+            return Err(Error::new(
+                Kind::Exists,
+                format!("snapshot {name} already exists"),
+            ));
+        }
+        if self.snapshots.len() == MAX_SNAPSHOTS {
+            return Err(Error::limit("too many named snapshots"));
+        }
+        Ok(())
+    }
+
     pub fn snapshots(&self) -> impl Iterator<Item = &Snapshot> {
         self.snapshots.values()
     }
@@ -189,6 +225,35 @@ impl Graph {
         self.snapshots
             .remove(name)
             .ok_or_else(|| Error::missing(format!("unknown snapshot {name}")))?;
+        Ok(())
+    }
+
+    /// Registers a snapshot created by an import. The name has already been
+    /// resolved to a free one by the caller; a last-moment collision would mean
+    /// the catalog changed under the import, which is a corruption.
+    pub fn insert_imported_snapshot(
+        &mut self,
+        name: &str,
+        made_at: Revision,
+        view: View,
+    ) -> Result<()> {
+        label(name)?;
+        if self.snapshots.contains_key(name) {
+            return Err(Error::corrupt(
+                "import snapshot name was taken before it could be published",
+            ));
+        }
+        if self.snapshots.len() == MAX_SNAPSHOTS {
+            return Err(Error::limit("too many named snapshots"));
+        }
+        self.snapshots.insert(
+            name.to_owned(),
+            Snapshot {
+                name: name.to_owned(),
+                view,
+                made_at,
+            },
+        );
         Ok(())
     }
 

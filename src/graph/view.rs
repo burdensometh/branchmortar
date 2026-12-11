@@ -77,35 +77,47 @@ impl View {
         Ok(())
     }
 
-    pub fn decode(decoder: &mut Decoder<'_>) -> Result<Self> {
-        let count = decoder.count(MAX_DEPTH)?;
-        if count == 0 {
+    /// Builds a view from already decoded layers, applying the same structural
+    /// rules used when a view is read back from disk. Forking an imported or
+    /// replayed snapshot relies on this to reject malformed ancestry before it
+    /// reaches the catalog.
+    pub fn from_layers(layers: Vec<Layer>) -> Result<Self> {
+        if layers.is_empty() {
             return Err(Error::corrupt("view has no layers"));
         }
-        let mut layers: Vec<Layer> = Vec::with_capacity(count);
+        if layers.len() > MAX_DEPTH {
+            return Err(Error::limit("view exceeds the maximum ancestor depth"));
+        }
         let mut seen = BTreeSet::new();
-        for _ in 0..count {
-            let layer = Layer {
-                branch: decoder.u64()?,
-                through: decoder.u64()?,
-            };
+        for (position, layer) in layers.iter().enumerate() {
             if layer.branch > layer.through || !seen.insert(layer.branch) {
                 return Err(Error::corrupt(
                     "view has an invalid layer identity or horizon",
                 ));
             }
-            if let Some(previous) = layers.last() {
+            if let Some(previous) = position.checked_sub(1).map(|index| &layers[index]) {
                 if previous.branch <= layer.branch || previous.through <= layer.through {
                     return Err(Error::corrupt(
                         "view ancestry does not descend in revision order",
                     ));
                 }
             }
-            layers.push(layer);
         }
         if layers.last().map(|layer| layer.branch) != Some(0) {
             return Err(Error::corrupt("view does not terminate in main"));
         }
         Ok(Self { layers })
+    }
+
+    pub fn decode(decoder: &mut Decoder<'_>) -> Result<Self> {
+        let count = decoder.count(MAX_DEPTH)?;
+        let mut layers: Vec<Layer> = Vec::with_capacity(count);
+        for _ in 0..count {
+            layers.push(Layer {
+                branch: decoder.u64()?,
+                through: decoder.u64()?,
+            });
+        }
+        Self::from_layers(layers)
     }
 }

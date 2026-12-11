@@ -1,5 +1,6 @@
 use crate::disk::{label, Decoder, Encoder, Error, Result};
-use crate::graph::BranchId;
+use crate::graph::{BranchId, Revision, View};
+use crate::import::ImportKey;
 use crate::merge::{Plan, MAX_PLAN_KEYS};
 use crate::tables::{check_batch, Change, MAX_BATCH};
 
@@ -38,6 +39,35 @@ pub enum Event {
     Abort {
         request: String,
     },
+    ImportOpen {
+        key: ImportKey,
+        name: String,
+        source_name: String,
+        source_view: View,
+        rows: u64,
+        deleted: u64,
+        payload: u64,
+        digest: u32,
+        source_branch: BranchId,
+        source_through: Revision,
+    },
+    ImportLayer {
+        batch: Revision,
+        source_branch: BranchId,
+        source_through: Revision,
+    },
+    ImportRow {
+        batch: Revision,
+        branch: BranchId,
+        source_revision: Revision,
+        changes: Vec<Change>,
+    },
+    ImportSeal {
+        batch: Revision,
+        view: View,
+        /// Root-to-head local layers, each with the highest revision written.
+        slots: Vec<(BranchId, Revision)>,
+    },
 }
 
 impl Event {
@@ -52,6 +82,10 @@ impl Event {
             Self::Prepare { .. } => "prepare",
             Self::Publish { .. } => "publish",
             Self::Abort { .. } => "abort",
+            Self::ImportOpen { .. } => "import-open",
+            Self::ImportLayer { .. } => "import-layer",
+            Self::ImportRow { .. } => "import-row",
+            Self::ImportSeal { .. } => "import-seal",
         }
     }
 
@@ -103,6 +137,66 @@ impl Event {
                 encoder.u8(9);
                 encoder.string(request)?;
             }
+            Self::ImportOpen {
+                key,
+                name,
+                source_name,
+                source_view,
+                rows,
+                deleted,
+                payload,
+                digest,
+                source_branch,
+                source_through,
+            } => {
+                encoder.u8(10);
+                key.encode(encoder)?;
+                encoder.string(name)?;
+                encoder.string(source_name)?;
+                source_view.encode(encoder)?;
+                encoder.u64(*rows);
+                encoder.u64(*deleted);
+                encoder.u64(*payload);
+                encoder.u32(*digest);
+                encoder.u64(*source_branch);
+                encoder.u64(*source_through);
+            }
+            Self::ImportLayer {
+                batch,
+                source_branch,
+                source_through,
+            } => {
+                encoder.u8(11);
+                encoder.u64(*batch);
+                encoder.u64(*source_branch);
+                encoder.u64(*source_through);
+            }
+            Self::ImportRow {
+                batch,
+                branch,
+                source_revision,
+                changes,
+            } => {
+                encoder.u8(12);
+                encoder.u64(*batch);
+                encoder.u64(*branch);
+                encoder.u64(*source_revision);
+                encode_changes(encoder, changes)?;
+            }
+            Self::ImportSeal {
+                batch,
+                view,
+                slots,
+            } => {
+                encoder.u8(13);
+                encoder.u64(*batch);
+                view.encode(encoder)?;
+                encoder.count(slots.len())?;
+                for (branch, revision) in slots {
+                    encoder.u64(*branch);
+                    encoder.u64(*revision);
+                }
+            }
         }
         Ok(())
     }
@@ -142,6 +236,43 @@ impl Event {
             9 => Ok(Self::Abort {
                 request: decode_label(decoder)?,
             }),
+            10 => Ok(Self::ImportOpen {
+                key: ImportKey::decode(decoder)?,
+                name: decode_label(decoder)?,
+                source_name: decode_label(decoder)?,
+                source_view: View::decode(decoder)?,
+                rows: decoder.u64()?,
+                deleted: decoder.u64()?,
+                payload: decoder.u64()?,
+                digest: decoder.u32()?,
+                source_branch: decoder.u64()?,
+                source_through: decoder.u64()?,
+            }),
+            11 => Ok(Self::ImportLayer {
+                batch: decoder.u64()?,
+                source_branch: decoder.u64()?,
+                source_through: decoder.u64()?,
+            }),
+            12 => Ok(Self::ImportRow {
+                batch: decoder.u64()?,
+                branch: decoder.u64()?,
+                source_revision: decoder.u64()?,
+                changes: decode_changes(decoder, MAX_BATCH, false)?,
+            }),
+            13 => {
+                let batch = decoder.u64()?;
+                let view = View::decode(decoder)?;
+                let count = decoder.count(crate::graph::MAX_DEPTH)?;
+                let mut slots = Vec::with_capacity(count);
+                for _ in 0..count {
+                    slots.push((decoder.u64()?, decoder.u64()?));
+                }
+                Ok(Self::ImportSeal {
+                    batch,
+                    view,
+                    slots,
+                })
+            }
             tag => Err(Error::corrupt(format!("unknown WAL event type {tag}"))),
         }
     }

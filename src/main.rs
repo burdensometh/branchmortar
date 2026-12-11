@@ -14,6 +14,7 @@ const USAGE: &str = "branchmortar serve --data DIR --socket PATH [--clients N] [
 branchmortar ctl SOCKET COMMAND [ARG...]
 branchmortar session SOCKET
 branchmortar export SOCKET SNAPSHOT FILE
+branchmortar import SOCKET FILE [SNAPSHOT]
 branchmortar archive-check FILE
 branchmortar version";
 
@@ -33,6 +34,11 @@ enum Invocation {
         socket: PathBuf,
         snapshot: String,
         destination: PathBuf,
+    },
+    Import {
+        socket: PathBuf,
+        archive: PathBuf,
+        name: Option<String>,
     },
     ArchiveCheck(PathBuf),
     Version,
@@ -115,6 +121,27 @@ impl Invocation {
                 &mut args,
                 "archive-check requires a file",
             )?)),
+            Some("import") => {
+                let socket = socket(&mut args)?;
+                let archive = args
+                    .next()
+                    .map(PathBuf::from)
+                    .ok_or_else(|| Error::invalid("import requires an archive file"))?;
+                let name = match args.next() {
+                    Some(name) => {
+                        if args.next().is_some() {
+                            return Err(Error::invalid("import accepts at most one snapshot name"));
+                        }
+                        Some(text(&name)?.to_owned())
+                    }
+                    None => None,
+                };
+                Ok(Self::Import {
+                    socket,
+                    archive,
+                    name,
+                })
+            }
             Some("session") => {
                 let socket = socket(&mut args)?;
                 if args.next().is_some() {
@@ -157,9 +184,42 @@ impl Invocation {
                 destination,
             } => {
                 let mut client = Client::connect(socket, Duration::from_secs(60))?;
-                archive_report(&export_snapshot(&mut client, &snapshot, &destination)?);
+                let scan = export_snapshot(&mut client, &snapshot, &destination)?;
+                archive_report(&scan.name, &scan.view, &scan.summary);
             }
-            Self::ArchiveCheck(path) => archive_report(&check_archive(&path)?),
+            Self::ArchiveCheck(path) => {
+                let scan = check_archive(&path)?;
+                archive_report(&scan.name, &scan.view, &scan.summary);
+            }
+            Self::Import {
+                socket,
+                archive,
+                name,
+            } => {
+                let mut client = Client::connect(socket, Duration::from_secs(60))?;
+                let absolute = archive
+                    .canonicalize()
+                    .map_err(|err| Error::io("resolve archive path", err))?;
+                let path = absolute
+                    .to_str()
+                    .filter(|path| !path.bytes().any(|byte| byte.is_ascii_whitespace()))
+                    .ok_or_else(|| {
+                        Error::invalid(
+                            "import paths must be UTF-8 and contain no ASCII whitespace",
+                        )
+                    })?;
+                let command = match name {
+                    Some(name) => format!("IMPORT {path} {name}"),
+                    None => format!("IMPORT {path}"),
+                };
+                let reply = client.request(&command)?;
+                reply
+                    .write_to(&mut io::stdout().lock())
+                    .map_err(|err| Error::io("write response", err))?;
+                if !reply.is_ok() {
+                    return Ok(ExitCode::from(2));
+                }
+            }
             Self::Session(socket) => {
                 let mut client = Client::connect(socket, Duration::from_secs(60))?;
                 return session(&mut client, io::stdin().lock(), io::stdout().lock());
@@ -169,12 +229,13 @@ impl Invocation {
     }
 }
 
-fn archive_report(summary: &ArchiveSummary) {
+fn archive_report(name: &str, view: &branchmortar::graph::View, summary: &ArchiveSummary) {
+    let head = view.head();
     println!(
         "archive\t{}\t{}\t{}\t{}\t{}\t{}\t{:08x}",
-        summary.snapshot,
-        summary.head.branch,
-        summary.head.through,
+        name,
+        head.branch,
+        head.through,
         summary.rows,
         summary.deleted,
         summary.payload,

@@ -64,6 +64,15 @@ target/release/branchmortar archive-check var/original.bma
 
 The portable archive includes the view chain, visible rows, tombstones and an integrity trailer. The offline checker validates frame bounds, version origins, ordering, counts and checksums. Integrity checks identify accidental corruption. Archive publication uses a same-directory staging file.
 
+## Importing an archive
+
+`IMPORT FILE [SNAPSHOT]` (or `branchmortar import SOCKET FILE [SNAPSHOT]`) installs a sealed archive into a running store as a new snapshot that can be forked like any local one. The archive is validated in full before a single journal frame is written; a damaged tail or a bad checksum is rejected and nothing changes.
+
+Foreign branch identities are always remapped onto fresh local revisions, so a source and target store may share branch names and branch numbers. Local objects are never overwritten: if the requested snapshot name is taken, the import takes the next free suffixed name (`original`, then `original-1`, …). The archive's own branch and revision stamps are retained as provenance, so `GET`, `SCAN`, `DIFF` and `TRACE` on the imported snapshot report the source branch and version of each key and still distinguish a missing key, a deletion tombstone and an explicit empty value.
+
+An import becomes visible only when its final seal frame is durable. If the process exits mid-import, the earlier frames replay as an unfinished batch that no snapshot name refers to, so a reopen never exposes a half snapshot; rerunning the same import completes it. Re-importing an archive that is already present is idempotent and returns the existing snapshot. `IMPORTS` lists imported snapshots with their source name, digest and row counts, and `DROP-SNAPSHOT` removes an imported snapshot together with its provenance.
+
+
 BranchMortar serializes WAL publication and table maintenance under a writer lock. Use bounded batch and page sizes on a memory-limited service. A table is limited to 128 MiB and 524,288 rows, and the active manifest holds up to 1,024 table descriptors. The default server allows 32 connected clients with 60-second socket timeouts. The local socket grants its owner access to all branch and maintenance commands.
 
 ## Verification

@@ -71,6 +71,11 @@ pub enum Command {
     Clean,
     Artifacts,
     Check,
+    Import {
+        path: String,
+        name: Option<String>,
+    },
+    Imports,
     Wal {
         after: u64,
         limit: usize,
@@ -165,6 +170,15 @@ impl Command {
             ("CLEAN", []) => Self::Clean,
             ("ARTIFACTS", []) => Self::Artifacts,
             ("CHECK", []) => Self::Check,
+            ("IMPORT", [path]) => Self::Import {
+                path: (*path).to_owned(),
+                name: None,
+            },
+            ("IMPORT", [path, name]) => Self::Import {
+                path: (*path).to_owned(),
+                name: Some((*name).to_owned()),
+            },
+            ("IMPORTS", []) => Self::Imports,
             ("WAL", [after, limit]) => Self::Wal {
                 after: revision(after)?,
                 limit: positive(limit, 4096)?,
