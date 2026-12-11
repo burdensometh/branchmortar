@@ -1,7 +1,7 @@
 use crate::disk::{Error, Kind, Result};
 use crate::graph::{BranchId, Graph, Revision};
 use crate::journal::{Event, Journal};
-use crate::merge::{Book, Decision, Receipt};
+use crate::merge::{Book, Decision, Receipt, RevertDecision, RevertReceipt};
 use crate::tables::{Change, History, Stamp, Store};
 
 use super::fault::Gate;
@@ -98,6 +98,33 @@ impl Catalog {
             Event::Abort { request } => {
                 self.merges.abort(&request, revision)?;
                 Ok(0)
+            }
+            Event::Revert {
+                request,
+                branch,
+                merge,
+                changes,
+            } => {
+                match self.merges.revert_decision(&self.graph, &request)? {
+                    RevertDecision::Apply {
+                        target,
+                        merge: expected_merge,
+                        changes: expected,
+                    } if target == branch && expected_merge == merge && expected == changes => (),
+                    _ => return Err(Error::corrupt("revert WAL event differs from its plan")),
+                }
+                let seen =
+                    self.apply_changes(history, revision, branch, &changes, persist_through)?;
+                self.merges.mark_reverted(
+                    &request,
+                    RevertReceipt {
+                        revision,
+                        target: branch,
+                        writes: changes.len(),
+                        merge,
+                    },
+                )?;
+                Ok(seen)
             }
         }
     }

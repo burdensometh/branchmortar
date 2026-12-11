@@ -133,6 +133,14 @@ impl History {
         self.at_layer(layer, key).map_or(Cell::Missing, Row::cell)
     }
 
+    /// Whether the branch holds a stored version of `key` past `revision`.
+    pub fn has_version_after(&self, branch: BranchId, key: &[u8], revision: Revision) -> bool {
+        self.branches
+            .get(&branch)
+            .and_then(|keys| keys.get(key))
+            .is_some_and(|versions| versions.keys().next_back().is_some_and(|last| *last > revision))
+    }
+
     pub fn get(&self, view: &View, key: &[u8]) -> Cell {
         view.layers()
             .iter()

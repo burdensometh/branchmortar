@@ -18,10 +18,19 @@ pub struct Receipt {
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct RevertReceipt {
+    pub revision: Revision,
+    pub target: BranchId,
+    pub writes: usize,
+    pub merge: Revision,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Status {
     Prepared,
     Published(Receipt),
     Aborted(Revision),
+    Reverted(RevertReceipt),
 }
 
 impl Status {
@@ -30,6 +39,7 @@ impl Status {
             Self::Prepared => "prepared",
             Self::Published(_) => "published",
             Self::Aborted(_) => "aborted",
+            Self::Reverted(_) => "reverted",
         }
     }
 }
@@ -46,6 +56,15 @@ pub enum Decision {
     Already(Receipt),
     Apply {
         target: BranchId,
+        changes: Vec<Change>,
+    },
+}
+
+pub enum RevertDecision {
+    Already(RevertReceipt),
+    Apply {
+        target: BranchId,
+        merge: Revision,
         changes: Vec<Change>,
     },
 }
@@ -119,6 +138,7 @@ impl Book {
         match record.status {
             Status::Published(receipt) => return Ok(Decision::Already(receipt)),
             Status::Aborted(_) => return Err(Error::new(Kind::Stale, "merge was aborted")),
+            Status::Reverted(_) => return Err(Error::new(Kind::Stale, "merge was reverted")),
             Status::Prepared => (),
         }
         let plan = &record.plan;
@@ -150,6 +170,49 @@ impl Book {
             return Err(Error::corrupt("publish repeats a terminal merge request"));
         }
         record.status = Status::Published(receipt);
+        Ok(())
+    }
+
+    /// Structural decision for a revert, safe to replay from the WAL.
+    ///
+    /// The returned changes are a pure function of the published plan, so replay
+    /// compares them against the recorded frame. The stricter "no later target
+    /// write" gate lives on the live path, where it can see the current history.
+    pub fn revert_decision(&self, graph: &Graph, request: &str) -> Result<RevertDecision> {
+        let record = self.visit(request)?;
+        let receipt = match record.status {
+            Status::Published(receipt) => receipt,
+            Status::Reverted(receipt) => return Ok(RevertDecision::Already(receipt)),
+            Status::Prepared => {
+                return Err(Error::new(Kind::Stale, "merge has not been published"))
+            }
+            Status::Aborted(_) => return Err(Error::new(Kind::Stale, "merge was aborted")),
+        };
+        let target = graph.require_writable(receipt.target)?;
+        let plan = &record.plan;
+        if target.id != plan.target_id() {
+            return Err(Error::new(
+                Kind::Stale,
+                "target changed after merge publication",
+            ));
+        }
+        Ok(RevertDecision::Apply {
+            target: receipt.target,
+            merge: receipt.revision,
+            changes: plan.revert_changes(),
+        })
+    }
+
+    pub fn mark_reverted(&mut self, request: &str, receipt: RevertReceipt) -> Result<()> {
+        let record = self
+            .requests
+            .get_mut(request)
+            .ok_or_else(|| Error::corrupt("revert references an absent merge request"))?;
+        match record.status {
+            Status::Published(published) if published.revision == receipt.merge => (),
+            _ => return Err(Error::corrupt("revert does not follow its publication")),
+        }
+        record.status = Status::Reverted(receipt);
         Ok(())
     }
 

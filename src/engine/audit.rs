@@ -48,6 +48,9 @@ impl Database {
                 Event::Write { branch, changes }
                 | Event::Publish {
                     branch, changes, ..
+                }
+                | Event::Revert {
+                    branch, changes, ..
                 } => {
                     oracle.apply(branch, info.revision, changes)?;
                 }

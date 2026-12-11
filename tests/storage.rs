@@ -241,6 +241,50 @@ fn simultaneous_publish_and_durable_retry_return_one_receipt() {
 }
 
 #[test]
+fn simultaneous_reverts_return_one_receipt_and_append_one_frame() {
+    let dir = Space::new();
+    let db = Arc::new(dir.open());
+    db.seal("main", "initial").unwrap();
+    db.fork("initial", "fork").unwrap();
+    put(&db, "fork", "key", "edit");
+    db.prepare("request", "fork", "main", Policy::Source)
+        .unwrap();
+    let published = db.publish("request").unwrap();
+    let barrier = Barrier::new(2);
+    let receipts = std::thread::scope(|scope| {
+        let a = scope.spawn(|| {
+            barrier.wait();
+            db.revert("request").unwrap()
+        });
+        let b = scope.spawn(|| {
+            barrier.wait();
+            db.revert("request").unwrap()
+        });
+        (a.join().unwrap(), b.join().unwrap())
+    });
+    assert_eq!(receipts.0, receipts.1);
+    assert_eq!(receipts.0.merge, published.revision);
+    assert_eq!(db.stats().unwrap().revision, receipts.0.revision);
+    db.flush().unwrap();
+    drop(db);
+    let db = dir.open();
+    assert_eq!(db.revert("request").unwrap(), receipts.0);
+    assert_eq!(
+        db.plan("request").unwrap().status,
+        Status::Reverted(receipts.0)
+    );
+    assert!(matches!(
+        db.get(&branch("main"), b"key").unwrap(),
+        Cell::Deleted { .. }
+    ));
+    let frames = db.journal(0, 32).unwrap().frames;
+    assert_eq!(
+        frames.iter().filter(|row| row.event == "revert").count(),
+        1
+    );
+}
+
+#[test]
 fn scans_and_diffs_page_on_visible_keys_and_keep_explicit_empty_values() {
     let dir = Space::new();
     let db = dir.open();
@@ -365,4 +409,184 @@ fn exclusive_writer_and_nonexistent_id_do_not_mutate_the_wal() {
         db.get(&branch("reuse"), b"irrelevant").unwrap(),
         Cell::Missing
     );
+}
+
+#[test]
+fn revert_restores_prior_state_and_replays_its_receipt() {
+    let dir = Space::new();
+    let db = dir.open();
+    put(&db, "main", "kept", "pre-merge");
+    put(&db, "main", "overridden", "before");
+    put(&db, "main", "removed", "delete-me");
+    db.seal("main", "base").unwrap();
+    db.fork("base", "draft").unwrap();
+    put(&db, "draft", "overridden", "after");
+    put(&db, "draft", "created", "new");
+    db.write("draft", vec![Change::delete(b"removed".as_slice())])
+        .unwrap();
+    db.prepare("merge", "draft", "main", Policy::Source)
+        .unwrap();
+    let published = db.publish("merge").unwrap();
+    assert_eq!(published.writes, 3);
+    assert_eq!(data(db.get(&branch("main"), b"created").unwrap()), b"new");
+    assert_eq!(
+        data(db.get(&branch("main"), b"overridden").unwrap()),
+        b"after"
+    );
+
+    let reverted = db.revert("merge").unwrap();
+    assert_eq!(reverted.merge, published.revision);
+    assert_eq!(reverted.target, 0);
+    assert_eq!(reverted.writes, 3);
+    assert_ne!(reverted.revision, published.revision);
+    assert_eq!(db.revert("merge").unwrap(), reverted);
+
+    assert_eq!(
+        data(db.get(&branch("main"), b"overridden").unwrap()),
+        b"before"
+    );
+    // A created key cannot lose its appended version, so the revert leaves a
+    // tombstone that still reads as absent to live-mode lookup/scan.
+    assert!(matches!(
+        db.get(&branch("main"), b"created").unwrap(),
+        Cell::Deleted { .. }
+    ));
+    assert_eq!(
+        data(db.get(&branch("main"), b"removed").unwrap()),
+        b"delete-me"
+    );
+    assert_eq!(
+        data(db.get(&branch("main"), b"kept").unwrap()),
+        b"pre-merge"
+    );
+    assert_eq!(
+        db.plan("merge").unwrap().status,
+        Status::Reverted(reverted)
+    );
+
+    let frames = db.journal(0, 64).unwrap().frames;
+    assert_eq!(frames.iter().filter(|row| row.event == "revert").count(), 1);
+
+    db.flush().unwrap();
+    db.compact().unwrap();
+    db.clean().unwrap();
+    drop(db);
+    let db = dir.open();
+    assert_eq!(db.revert("merge").unwrap(), reverted);
+    assert_eq!(
+        db.plan("merge").unwrap().status,
+        Status::Reverted(reverted)
+    );
+    assert_eq!(
+        data(db.get(&branch("main"), b"overridden").unwrap()),
+        b"before"
+    );
+    // A created key cannot lose its appended version, so the revert leaves a
+    // tombstone that still reads as absent to live-mode lookup/scan.
+    assert!(matches!(
+        db.get(&branch("main"), b"created").unwrap(),
+        Cell::Deleted { .. }
+    ));
+    assert_eq!(
+        data(db.get(&branch("main"), b"removed").unwrap()),
+        b"delete-me"
+    );
+    assert_eq!(
+        db.journal(0, 64)
+            .unwrap()
+            .frames
+            .iter()
+            .filter(|row| row.event == "revert")
+            .count(),
+        1
+    );
+    assert_eq!(db.audit(&ReadPoint::Root(branch("main")), &range(64, None)).unwrap().mismatches, 0);
+}
+
+#[test]
+fn a_later_target_write_on_any_affected_key_blocks_the_whole_revert() {
+    let dir = Space::new();
+    let db = dir.open();
+    db.seal("main", "base").unwrap();
+    db.fork("base", "draft").unwrap();
+    put(&db, "draft", "alpha", "a1");
+    put(&db, "draft", "beta", "b1");
+    db.prepare("merge", "draft", "main", Policy::Source)
+        .unwrap();
+    db.publish("merge").unwrap();
+    // A later target write that happens to reproduce the merged value still counts.
+    put(&db, "main", "beta", "b1");
+    let refused = db.revert("merge").unwrap_err();
+    assert_eq!(refused.kind(), Kind::Stale);
+    // The refused batch leaves the merged values untouched.
+    assert_eq!(data(db.get(&branch("main"), b"alpha").unwrap()), b"a1");
+    assert_eq!(data(db.get(&branch("main"), b"beta").unwrap()), b"b1");
+
+    // An unrelated key does not block the revert.
+    let dir_ok = Space::new();
+    let db_ok = dir_ok.open();
+    db_ok.seal("main", "base").unwrap();
+    db_ok.fork("base", "draft").unwrap();
+    put(&db_ok, "draft", "alpha", "a1");
+    db_ok.prepare("merge", "draft", "main", Policy::Source)
+        .unwrap();
+    db_ok.publish("merge").unwrap();
+    put(&db_ok, "main", "elsewhere", "unrelated");
+    db_ok.revert("merge").unwrap();
+    assert!(matches!(
+        db_ok.get(&branch("main"), b"alpha").unwrap(),
+        Cell::Deleted { .. }
+    ));
+    assert_eq!(
+        data(db_ok.get(&branch("main"), b"elsewhere").unwrap()),
+        b"unrelated"
+    );
+}
+
+#[test]
+fn revert_requires_a_published_merge() {
+    let dir = Space::new();
+    let db = dir.open();
+    db.seal("main", "base").unwrap();
+    db.fork("base", "draft").unwrap();
+    put(&db, "draft", "alpha", "a1");
+    db.prepare("open", "draft", "main", Policy::Source)
+        .unwrap();
+    assert_eq!(db.revert("open").unwrap_err().kind(), Kind::Stale);
+
+    db.abort("open").unwrap();
+    assert_eq!(db.revert("open").unwrap_err().kind(), Kind::Stale);
+    assert_eq!(db.revert("absent").unwrap_err().kind(), Kind::Missing);
+}
+
+#[test]
+fn reverting_an_empty_merge_records_a_receipt_without_advancing() {
+    let dir = Space::new();
+    let db = dir.open();
+    put(&db, "main", "shared", "base");
+    db.seal("main", "base").unwrap();
+    db.fork("base", "draft").unwrap();
+    db.prepare("empty", "draft", "main", Policy::Source)
+        .unwrap();
+    let published = db.publish("empty").unwrap();
+    assert_eq!(published.writes, 0);
+    let head_before = db.branch("main").unwrap().view.head().through;
+    let reverted = db.revert("empty").unwrap();
+    assert_eq!(reverted.writes, 0);
+    assert_eq!(reverted.merge, published.revision);
+    assert_eq!(db.branch("main").unwrap().view.head().through, head_before);
+    assert_eq!(db.revert("empty").unwrap(), reverted);
+    assert_eq!(
+        db.journal(0, 32)
+            .unwrap()
+            .frames
+            .iter()
+            .filter(|row| row.event == "revert")
+            .count(),
+        1
+    );
+    drop(db);
+    let db = dir.open();
+    assert_eq!(db.revert("empty").unwrap(), reverted);
+    assert_eq!(data(db.get(&branch("main"), b"shared").unwrap()), b"base");
 }

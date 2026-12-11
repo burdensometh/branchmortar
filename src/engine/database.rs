@@ -4,7 +4,9 @@ use std::sync::{RwLock, RwLockReadGuard, RwLockWriteGuard};
 use crate::disk::{label, validate_root, DirectoryLock, Error, Kind, Result};
 use crate::graph::{Branch, BranchId, Revision, Root, Snapshot, View};
 use crate::journal::{Event, FrameInfo, Journal, Replay};
-use crate::merge::{Decision, Plan, PlanRecord, Policy, Receipt, Status};
+use crate::merge::{
+    Decision, Plan, PlanRecord, Policy, Receipt, RevertDecision, RevertReceipt, Status,
+};
 use crate::tables::{
     check_batch, check_key, Artifact, Cell, Change, Page, Range, Store, StoreCheck, MAX_BATCH,
 };
@@ -343,6 +345,9 @@ impl Database {
             Status::Published(_) => {
                 return Err(Error::new(Kind::Stale, "published merge cannot be aborted"))
             }
+            Status::Reverted(_) => {
+                return Err(Error::new(Kind::Stale, "reverted merge cannot be aborted"))
+            }
         }
         state.commit(
             Event::Abort {
@@ -350,6 +355,55 @@ impl Database {
             },
             &self.gate,
         )
+    }
+
+    pub fn revert(&self, request: &str) -> Result<RevertReceipt> {
+        label(request)?;
+        let mut state = self.write_state()?;
+        let RevertDecision::Apply {
+            target,
+            merge,
+            changes,
+        } = state
+            .catalog
+            .merges
+            .revert_decision(&state.catalog.graph, request)?
+        else {
+            let Status::Reverted(receipt) = state.catalog.merges.visit(request)?.status else {
+                return Err(Error::corrupt("terminal revert lost its receipt"));
+            };
+            return Ok(receipt);
+        };
+        // Any later target-branch version of an affected key, even one holding the
+        // same bytes, means the operator has moved on: refuse the whole batch.
+        let plan = state.catalog.merges.visit(request)?.plan.clone();
+        for entry in plan.entries.iter().filter(|entry| plan.applies(entry)) {
+            if state
+                .history
+                .has_version_after(target, &entry.key, merge)
+            {
+                return Err(Error::new(
+                    Kind::Stale,
+                    "an affected key gained a later write on the target branch",
+                ));
+            }
+        }
+        let writes = changes.len();
+        let revision = state.commit(
+            Event::Revert {
+                request: request.to_owned(),
+                branch: target,
+                merge,
+                changes,
+            },
+            &self.gate,
+        )?;
+        Ok(RevertReceipt {
+            revision,
+            target,
+            writes,
+            merge,
+        })
     }
 
     pub fn plan(&self, request: &str) -> Result<PlanRecord> {

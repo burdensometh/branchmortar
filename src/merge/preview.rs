@@ -183,15 +183,34 @@ impl Plan {
             .count()
     }
 
+    pub fn applies(&self, entry: &Entry) -> bool {
+        match entry.disposition() {
+            Disposition::Apply => true,
+            Disposition::Conflict => self.policy == Policy::Source,
+            Disposition::Equivalent => false,
+        }
+    }
+
     pub fn changes(&self) -> Vec<Change> {
         self.entries
             .iter()
-            .filter(|entry| {
-                let disposition = entry.disposition();
-                disposition == Disposition::Apply
-                    || (disposition == Disposition::Conflict && self.policy == Policy::Source)
-            })
+            .filter(|entry| self.applies(entry))
             .filter_map(|entry| entry.source.as_change(&entry.key))
+            .collect()
+    }
+
+    /// Content that returning each published key to its pre-merge state requires.
+    ///
+    /// Only keys the merge actually wrote appear. A key the merge introduced
+    /// returns as a tombstone, since a version store cannot drop an appended row.
+    pub fn revert_changes(&self) -> Vec<Change> {
+        self.entries
+            .iter()
+            .filter(|entry| self.applies(entry))
+            .map(|entry| match &entry.target {
+                Cell::Value { bytes, .. } => Change::put(entry.key.as_slice(), bytes.as_slice()),
+                Cell::Deleted { .. } | Cell::Missing => Change::delete(entry.key.as_slice()),
+            })
             .collect()
     }
 

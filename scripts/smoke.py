@@ -160,8 +160,19 @@ def run(binary, room):
             assert get(reader, "branch:main", "equal")[-1] == "~"
             assert [row[1] for row in reader.ask("WAL 0 64")[1:] if row[2] == "publish"] == [receipt[2]]
             assert reader.ask("AUDIT branch:main - -")[0][-1] == "0"
+            reverted = reader.ask("REVERT publish")[0]
+            assert reverted[:2] == ["OK", "reverted"] and len(reverted) == 6, reverted
+            revert_revision, revert_target, revert_writes, revert_merge = reverted[2:]
+            assert revert_target == "0" and revert_merge == receipt[2], reverted
+            assert reader.ask("REVERT publish")[0] == reverted
+            assert reader.ask("PLAN publish - 1")[0][4] == "reverted"
+            assert get(reader, "branch:main", "new") == ["deleted", "0", revert_revision, "-"]
+            assert get(reader, "branch:main", "tail")[-1] == hx("still writing")
+            assert get(reader, "branch:main", "equal")[-1] == "~"
+            assert [row[1] for row in reader.ask("WAL 0 64")[1:] if row[2] == "revert"] == [revert_revision]
+            assert reader.ask("AUDIT branch:main - -")[0][-1] == "0"
             archive_roundtrip(binary, server, room)
-            print(f"reopened pid={server.process.pid} single publish frame={receipt[2]}")
+            print(f"reopened pid={server.process.pid} publish={receipt[2]} revert={revert_revision}")
     finally:
         server.stop()
 

@@ -1,5 +1,5 @@
 use crate::disk::{label, Decoder, Encoder, Error, Result};
-use crate::graph::BranchId;
+use crate::graph::{BranchId, Revision};
 use crate::merge::{Plan, MAX_PLAN_KEYS};
 use crate::tables::{check_batch, Change, MAX_BATCH};
 
@@ -38,6 +38,12 @@ pub enum Event {
     Abort {
         request: String,
     },
+    Revert {
+        request: String,
+        branch: BranchId,
+        merge: Revision,
+        changes: Vec<Change>,
+    },
 }
 
 impl Event {
@@ -52,6 +58,7 @@ impl Event {
             Self::Prepare { .. } => "prepare",
             Self::Publish { .. } => "publish",
             Self::Abort { .. } => "abort",
+            Self::Revert { .. } => "revert",
         }
     }
 
@@ -103,6 +110,18 @@ impl Event {
                 encoder.u8(9);
                 encoder.string(request)?;
             }
+            Self::Revert {
+                request,
+                branch,
+                merge,
+                changes,
+            } => {
+                encoder.u8(10);
+                encoder.string(request)?;
+                encoder.u64(*branch);
+                encoder.u64(*merge);
+                encode_changes(encoder, changes)?;
+            }
         }
         Ok(())
     }
@@ -141,6 +160,12 @@ impl Event {
             }),
             9 => Ok(Self::Abort {
                 request: decode_label(decoder)?,
+            }),
+            10 => Ok(Self::Revert {
+                request: decode_label(decoder)?,
+                branch: decoder.u64()?,
+                merge: decoder.u64()?,
+                changes: decode_changes(decoder, MAX_PLAN_KEYS, true)?,
             }),
             tag => Err(Error::corrupt(format!("unknown WAL event type {tag}"))),
         }

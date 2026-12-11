@@ -82,12 +82,22 @@ pub fn receipt_fields(receipt: Receipt) -> [String; 3] {
     ]
 }
 
+pub fn revert_fields(receipt: crate::merge::RevertReceipt) -> [String; 4] {
+    [
+        receipt.revision.to_string(),
+        receipt.target.to_string(),
+        receipt.writes.to_string(),
+        receipt.merge.to_string(),
+    ]
+}
+
 fn plan_fields(record: &PlanRecord) -> [String; 11] {
     let plan = &record.plan;
     let terminal = match record.status {
         Status::Prepared => None,
         Status::Aborted(revision) => Some(revision),
         Status::Published(receipt) => Some(receipt.revision),
+        Status::Reverted(receipt) => Some(receipt.revision),
     };
     [
         record.request.clone(),
@@ -293,6 +303,7 @@ pub fn help() -> Result<Reply> {
         "PLAN REQUEST AFTER LIMIT",
         "PLANS AFTER LIMIT",
         "PUBLISH REQUEST",
+        "REVERT REQUEST",
         "ABORT REQUEST",
         "FLUSH",
         "COMPACT",
