@@ -366,3 +366,95 @@ fn exclusive_writer_and_nonexistent_id_do_not_mutate_the_wal() {
         Cell::Missing
     );
 }
+
+#[test]
+fn flattening_ancestors_restores_fork_depth_without_losing_provenance() {
+    let dir = Space::new();
+    let db = dir.open();
+    put(&db, "main", "doc", "base");
+    db.seal("main", "gen0").unwrap();
+    db.fork("gen0", "chain").unwrap();
+    put(&db, "chain", "doc", "chain-edit");
+    // Attach a snapshot and a held view partway along the chain.
+    db.seal("chain", "gen1").unwrap();
+    let held = db.pin(&snap("gen1")).unwrap().0;
+    db.fork("gen1", "depth").unwrap();
+    // Build drafts until the logical depth budget is exhausted. The first
+    // refusal is expected; after that we flatten and keep deriving.
+    let mut current = "depth".to_owned();
+    let mut flattens = 0;
+    for step in 0..40 {
+        let snapshot = format!("snap{step}");
+        db.seal(&current, &snapshot).unwrap();
+        let next = format!("draft{step}");
+        match db.fork(&snapshot, &next) {
+            Ok(_) => (),
+            Err(err) => {
+                assert_eq!(err.kind(), Kind::Limit, "unexpected fork failure: {err}");
+                db.flatten(&current).unwrap();
+                flattens += 1;
+                db.seal(&current, &format!("retry{step}")).unwrap();
+                db.fork(&format!("retry{step}"), &next).unwrap();
+            }
+        }
+        put(&db, &next, "doc", &format!("edit{step}"));
+        current = next;
+    }
+    assert!(flattens >= 1, "the depth budget was never reached");
+    // The chain kept deriving past the depth budget. Snapshots and held views
+    // taken along the old chain keep their content and their origin stamps.
+    assert_eq!(data(db.get(&snap("gen0"), b"doc").unwrap()), b"base");
+    assert_eq!(data(db.get(&snap("gen1"), b"doc").unwrap()), b"chain-edit");
+    assert_eq!(data(db.get_pinned(held, b"doc").unwrap()), b"chain-edit");
+    let latest = db.branch(&current).unwrap();
+    let cell = db.get(&branch(&current), b"doc").unwrap();
+    assert_eq!(cell.stamp().unwrap().branch, latest.id);
+    assert_eq!(data(cell), b"edit39");
+    // A fresh snapshot of the flattened branch can still be forked.
+    db.seal(&current, "final").unwrap();
+    db.fork("final", "resumed").unwrap();
+    put(&db, "resumed", "extra", "post-flatten");
+    // The flattened branch still merges back into its direct parent identity,
+    // which is the branch at physical layer one of its captured view.
+    let parent = latest.view.layers()[1].branch;
+    let parent_name = db
+        .branches()
+        .unwrap()
+        .into_iter()
+        .find(|branch| branch.id == parent)
+        .unwrap()
+        .name;
+    let record = db
+        .prepare("merge", &current, &parent_name, Policy::Source)
+        .unwrap();
+    assert!(record.plan.entries.iter().any(|entry| entry.key == b"doc"));
+    // Cleaning and reopening keep every result, including how the ancestor
+    // chain was flattened.
+    let starts_before = latest.view.starts().to_vec();
+    db.compact().unwrap();
+    db.clean().unwrap();
+    db.release(held).unwrap();
+    drop(db);
+    let db = dir.open();
+    let reopened = db.branch(&current).unwrap();
+    assert_eq!(reopened.view.starts(), starts_before.as_slice());
+    assert!(reopened.view.layers().len() > reopened.view.depth());
+    assert_eq!(
+        data(db.get(&branch("resumed"), b"doc").unwrap()),
+        b"edit39"
+    );
+    assert_eq!(data(db.get(&branch("resumed"), b"extra").unwrap()), b"post-flatten");
+    assert_eq!(data(db.get(&snap("gen0"), b"doc").unwrap()), b"base");
+    assert_eq!(data(db.get(&snap("gen1"), b"doc").unwrap()), b"chain-edit");
+    let trace = db
+        .trace(&ReadPoint::Root(branch("resumed")), b"doc")
+        .unwrap();
+    assert!(trace.steps.iter().any(|step| step.selected));
+    assert!(trace.steps.len() > 2);
+    assert_eq!(
+        db.audit(&ReadPoint::Root(branch("resumed")), &range(8, None))
+            .unwrap()
+            .mismatches,
+        0
+    );
+}

@@ -43,6 +43,8 @@ A view looks at its own branch up to a fixed revision and then walks its immutab
 
 `FREEZE` makes a branch read-only and leaves its parent writable. `DROP-SNAPSHOT` releases a name. `DROP-BRANCH` releases a branch name, while descendants and independent snapshots keep their own views. Reusing a name creates a distinct branch ID. The main branch is always ID zero.
 
+`FORK` counts logical ancestor generations, and a view may hold at most 32 of them. A long-lived chain eventually refuses to fork. `FLATTEN BRANCH` fuses a branch's ancestor generations into a single segment, so a fresh snapshot of that branch can fork again. Only the accounting changes: no key version moves, and every layer keeps its recorded branch and revision. Existing snapshots and held views keep reading the same content, `GET` and `TRACE` still report each key's original physical origin, and a flattened branch still merges into its direct parent identity. The grouping is itself a WAL catalog event, so it survives flushing, compaction, cleaning and reopening.
+
 ## Reviewing and publishing a merge
 
 A branch merges into the parent identity from which it forked. `PREPARE request source target policy` captures the source head, target head and common base. It compares all effective source edits against that base. The plan stores those three states and the original version of each reported key. An identical value on both sides is equivalent, even when each branch wrote it separately. A change made on only one side wins without conflict. Distinct edits on both sides conflict, including update versus deletion. The policy `reject` leaves a conflicting plan unable to publish. `source` and `target` resolve conflict keys in favor of one side.

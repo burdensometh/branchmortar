@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use crate::disk::{checksum, label, sync_directory, Decoder, Encoder, Error, Kind, Result};
-use crate::graph::{Layer, View, MAX_DEPTH};
+use crate::graph::{Layer, View, MAX_DEPTH, MAX_LAYERS};
 use crate::tables::{Cell, Stamp, MAX_KEY, MAX_VALUE};
 
 use super::client::Client;
@@ -274,20 +274,44 @@ fn expect_header<'a>(reply: &'a Reply, command: &str, width: usize) -> Result<Ve
 fn fetch_view(client: &mut Client, ticket: u64) -> Result<View> {
     let response = client.request(&format!("VIEW pin:{ticket}"))?;
     let fields = expect_header(&response, "view", 4)?;
-    if response.rows().len() > MAX_DEPTH {
-        return Err(Error::corrupt("archive service view exceeds depth"));
+    if response.rows().len() > MAX_LAYERS + MAX_DEPTH {
+        return Err(Error::corrupt("archive service view exceeds its layer budget"));
     }
-    let mut encoded = Encoder::new();
-    encoded.count(response.rows().len())?;
-    for (position, line) in response.rows().iter().enumerate() {
+    let mut layers = Vec::new();
+    let mut starts = Vec::new();
+    for line in response.rows() {
         let fields: Vec<_> = line.split('\t').collect();
         match fields.as_slice() {
-            ["layer", depth, branch, through] if revision(depth)? == position as u64 => {
-                encoded.u64(revision(branch)?);
-                encoded.u64(revision(through)?);
+            ["layer", depth, branch, through] => {
+                if revision(depth)? != layers.len() as u64 {
+                    return Err(Error::corrupt("view layer reply is out of order"));
+                }
+                layers.push(crate::graph::Layer {
+                    branch: revision(branch)?,
+                    through: revision(through)?,
+                });
+            }
+            ["segment", start] => {
+                if revision(start)? != starts.len() as u64 {
+                    return Err(Error::corrupt("view segment reply is out of order"));
+                }
+                starts.push(revision(start)? as usize);
             }
             _ => return Err(Error::corrupt("invalid view layer reply")),
         }
+    }
+    if starts.len() > MAX_DEPTH {
+        return Err(Error::corrupt("archive service view exceeds depth"));
+    }
+    let mut encoded = Encoder::new();
+    encoded.count(layers.len())?;
+    for layer in &layers {
+        encoded.u64(layer.branch);
+        encoded.u64(layer.through);
+    }
+    encoded.count(starts.len())?;
+    for start in &starts {
+        encoded.count(*start)?;
     }
     let bytes = encoded.finish();
     let view = View::decode(&mut Decoder::new(&bytes))?;

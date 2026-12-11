@@ -49,7 +49,10 @@ impl Catalog {
                 let base = self.graph.merge_base(plan.source_id(), plan.target_id())?;
                 let source = self.graph.branch_by_id(plan.source_id())?;
                 let target = self.graph.branch_by_id(plan.target_id())?;
-                if base != plan.base || source.view != plan.source || target.view != plan.target {
+                if !base.same_layers(&plan.base)
+                    || !source.view.same_layers(&plan.source)
+                    || !target.view.same_layers(&plan.target)
+                {
                     return Err(Error::corrupt(
                         "prepared views differ from the recorded branch heads",
                     ));
@@ -97,6 +100,10 @@ impl Catalog {
             }
             Event::Abort { request } => {
                 self.merges.abort(&request, revision)?;
+                Ok(0)
+            }
+            Event::Flatten { branch } => {
+                self.graph.flatten(branch)?;
                 Ok(0)
             }
         }

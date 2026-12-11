@@ -72,6 +72,7 @@ impl<'a> Session<'a> {
             Command::Freeze(name) => Ok(seq("frozen", db.freeze(&name)?)),
             Command::DropBranch(name) => Ok(seq("dropped-branch", db.drop_branch(&name)?)),
             Command::DropSnapshot(name) => Ok(seq("dropped-snapshot", db.drop_snapshot(&name)?)),
+            Command::Flatten(name) => Ok(seq("flattened", db.flatten(&name)?)),
             Command::Branches => admin::branches(db),
             Command::Snapshots => admin::snapshots(db),
             Command::View(subject) => {

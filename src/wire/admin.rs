@@ -41,7 +41,7 @@ pub fn branch_fields(branch: &Branch) -> [String; 5] {
         branch.id.to_string(),
         branch.view.head().through.to_string(),
         optional_revision(branch.frozen_at),
-        branch.view.layers().len().to_string(),
+        branch.view.depth().to_string(),
     ]
 }
 
@@ -52,7 +52,7 @@ pub fn snapshot_fields(snapshot: &Snapshot) -> [String; 5] {
         snapshot.made_at.to_string(),
         layer.branch.to_string(),
         layer.through.to_string(),
-        snapshot.view.layers().len().to_string(),
+        snapshot.view.depth().to_string(),
     ]
 }
 
@@ -281,6 +281,7 @@ pub fn help() -> Result<Reply> {
         "FREEZE BRANCH",
         "DROP-BRANCH BRANCH",
         "DROP-SNAPSHOT SNAPSHOT",
+        "FLATTEN BRANCH",
         "PUT BRANCH KEY VALUE",
         "DELETE BRANCH KEY",
         "BEGIN BRANCH",

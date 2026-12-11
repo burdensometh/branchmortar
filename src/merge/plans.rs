@@ -123,7 +123,7 @@ impl Book {
         }
         let plan = &record.plan;
         let target = graph.require_writable(plan.target_id())?;
-        if target.view != plan.target {
+        if !target.view.same_layers(&plan.target) {
             return Err(Error::new(
                 Kind::Stale,
                 "target changed after merge preparation",

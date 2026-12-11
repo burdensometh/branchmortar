@@ -180,6 +180,17 @@ impl Database {
         )
     }
 
+    /// Fuse a branch's ancestor generations into one logical segment so that
+    /// new drafts can keep forking after the depth budget was exhausted. No key
+    /// version moves: snapshots, held views, merge bases and the origin stamp
+    /// of every key stay exactly as they were.
+    pub fn flatten(&self, name: &str) -> Result<Revision> {
+        let mut state = self.write_state()?;
+        let id = state.catalog.graph.branch(name)?.id;
+        state.catalog.graph.check_flatten(id)?;
+        state.commit(Event::Flatten { branch: id }, &self.gate)
+    }
+
     pub fn write(&self, name: &str, changes: Vec<Change>) -> Result<Revision> {
         let mut state = self.write_state()?;
         let id = state.catalog.graph.branch(name)?.id;

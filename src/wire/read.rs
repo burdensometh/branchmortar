@@ -22,6 +22,9 @@ pub fn view(view: &View) -> Result<Reply> {
             ],
         )?;
     }
+    for start in view.starts() {
+        reply.row("segment", [start.to_string()])?;
+    }
     Ok(reply)
 }
 

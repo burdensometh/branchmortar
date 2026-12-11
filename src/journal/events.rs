@@ -38,6 +38,9 @@ pub enum Event {
     Abort {
         request: String,
     },
+    Flatten {
+        branch: BranchId,
+    },
 }
 
 impl Event {
@@ -52,6 +55,7 @@ impl Event {
             Self::Prepare { .. } => "prepare",
             Self::Publish { .. } => "publish",
             Self::Abort { .. } => "abort",
+            Self::Flatten { .. } => "flatten",
         }
     }
 
@@ -103,6 +107,10 @@ impl Event {
                 encoder.u8(9);
                 encoder.string(request)?;
             }
+            Self::Flatten { branch } => {
+                encoder.u8(10);
+                encoder.u64(*branch);
+            }
         }
         Ok(())
     }
@@ -141,6 +149,9 @@ impl Event {
             }),
             9 => Ok(Self::Abort {
                 request: decode_label(decoder)?,
+            }),
+            10 => Ok(Self::Flatten {
+                branch: decoder.u64()?,
             }),
             tag => Err(Error::corrupt(format!("unknown WAL event type {tag}"))),
         }

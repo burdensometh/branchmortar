@@ -131,7 +131,7 @@ impl Graph {
         if self.branches.len() == MAX_BRANCHES {
             return Err(Error::limit("too many active branches"));
         }
-        if self.snapshot(snapshot)?.view.layers().len() == MAX_DEPTH {
+        if self.snapshot(snapshot)?.view.depth() == MAX_DEPTH {
             return Err(Error::limit("snapshot is already at maximum fork depth"));
         }
         Ok(())
@@ -257,5 +257,33 @@ impl Graph {
             ));
         }
         Ok(base)
+    }
+
+    pub fn check_flatten(&self, id: BranchId) -> Result<()> {
+        let branch = self.branch_by_id(id)?;
+        if id == 0 || !branch.view.has_segmented_ancestors() {
+            if branch.view.flattened() && id != 0 {
+                return Err(Error::new(
+                    Kind::Stale,
+                    "branch ancestry is already flattened",
+                ));
+            }
+            return Err(Error::invalid("main has no ancestor chain to flatten"));
+        }
+        Ok(())
+    }
+
+    /// Reduce a branch's logical ancestor depth by fusing its ancestor
+    /// generations into one segment. Physical layers, key versions, snapshots
+    /// and held views are untouched, so every read keeps its original content
+    /// and origin; only the accounting that bounds future forks shrinks.
+    pub fn flatten(&mut self, id: BranchId) -> Result<()> {
+        self.check_flatten(id)?;
+        let branch = self
+            .branches
+            .get_mut(&id)
+            .ok_or_else(|| Error::corrupt("flatten lost its branch"))?;
+        branch.view = branch.view.flatten_ancestors();
+        Ok(())
     }
 }

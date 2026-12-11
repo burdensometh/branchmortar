@@ -238,7 +238,7 @@ impl Plan {
     }
 
     pub fn validate(&self) -> Result<()> {
-        if self.source.base().as_ref() != Some(&self.base)
+        if self.source.base().as_ref().is_none_or(|base| !base.same_layers(&self.base))
             || self.base.head().branch != self.target_id()
             || self.base.head().through > self.target.head().through
         {
