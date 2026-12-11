@@ -160,10 +160,38 @@ def run(binary, room):
             assert get(reader, "branch:main", "equal")[-1] == "~"
             assert [row[1] for row in reader.ask("WAL 0 64")[1:] if row[2] == "publish"] == [receipt[2]]
             assert reader.ask("AUDIT branch:main - -")[0][-1] == "0"
+            offline_roundtrip(reader)
             archive_roundtrip(binary, server, room)
             print(f"reopened pid={server.process.pid} single publish frame={receipt[2]}")
     finally:
         server.stop()
+
+
+def offline_roundtrip(reader):
+    reader.ask("SEAL main spare")
+    branch = reader.ask("FORK spare spare")[0]
+    branch_id = branch[3]
+    reader.ask(f"PUT spare {hx('kept')} {hx('value')}")
+    offlined = reader.ask("OFFLINE spare")[0]
+    assert offlined[:2] == ["OK", "offlined"], offlined
+    token = offlined[3]
+    assert len(reader.ask("OFFLINE")[1:]) == 1
+
+    # A free name may be claimed by a fresh fork under a new identity.
+    reader.ask("FORK spare spare")
+    assert get(reader, "branch:spare", "kept")[0] == "missing"
+    restored = reader.ask(f"RESTORE {token} spare-again")[0]
+    assert restored[:2] == ["OK", "restored"], restored
+    assert restored[3] == branch_id, restored
+    assert get(reader, "branch:spare-again", "kept")[-1] == hx("value")
+
+    # Purging invalidates the credential and lets compaction reclaim exclusive history.
+    reader.ask("OFFLINE spare-again")
+    token = reader.ask("OFFLINE")[1][3]
+    reader.ask(f"PURGE {token}")
+    assert reader.ask(f"RESTORE {token} gone", failure="missing")
+    assert len(reader.ask("OFFLINE")[1:]) == 0
+    assert get(reader, "branch:spare", "kept")[0] == "missing"
 
 
 def archive_roundtrip(binary, server, room):

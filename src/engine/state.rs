@@ -45,6 +45,18 @@ impl Catalog {
                 self.graph.drop_branch(branch)?;
                 Ok(0)
             }
+            Event::Retire { branch } => {
+                self.graph.retire(revision, branch)?;
+                Ok(0)
+            }
+            Event::Restore { token, name } => {
+                self.graph.restore(crate::graph::Token(token), &name)?;
+                Ok(0)
+            }
+            Event::Purge { token } => {
+                self.graph.purge(crate::graph::Token(token))?;
+                Ok(0)
+            }
             Event::Prepare { request, plan } => {
                 let base = self.graph.merge_base(plan.source_id(), plan.target_id())?;
                 let source = self.graph.branch_by_id(plan.source_id())?;

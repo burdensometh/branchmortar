@@ -43,6 +43,14 @@ A view looks at its own branch up to a fixed revision and then walks its immutab
 
 `FREEZE` makes a branch read-only and leaves its parent writable. `DROP-SNAPSHOT` releases a name. `DROP-BRANCH` releases a branch name, while descendants and independent snapshots keep their own views. Reusing a name creates a distinct branch ID. The main branch is always ID zero.
 
+## Taking branches offline, restoring and purging
+
+`OFFLINE branch` takes a branch out of service without discarding it. Its name is released at once, so `FORK` can reuse it for a distinct identity, but the retired identity keeps its branch ID, its last version and its frozen state. The reply carries a recovery token, and `OFFLINE` with no argument lists every offline branch with its token, original name, head revision and frozen marker. An offline branch is not addressable as `branch:NAME`; descendants, snapshots and held views keep their own views.
+
+`RESTORE token [branch]` reattaches a retired identity under a name that is currently free, keeping the same ID and last version so an old view can continue. Without a branch name the original name is used, which works whenever nothing has since claimed it. A restored branch that had been frozen comes back frozen. Restoration never overwrites a live branch; if the original name was reused, pass a fresh name.
+
+`PURGE token` permanently discards an offline identity, so its history is no longer retained and the token stops resolving. The command compacts immediately: versions reachable only through the purged branch leave the sorted tables, while versions still shared with another branch, snapshot or held view stay readable. The WAL retains the branch catalog events so the offline, restore and purge transitions remain auditable.
+
 ## Reviewing and publishing a merge
 
 A branch merges into the parent identity from which it forked. `PREPARE request source target policy` captures the source head, target head and common base. It compares all effective source edits against that base. The plan stores those three states and the original version of each reported key. An identical value on both sides is equivalent, even when each branch wrote it separately. A change made on only one side wins without conflict. Distinct edits on both sides conflict, including update versus deletion. The policy `reject` leaves a conflicting plan unable to publish. `source` and `target` resolve conflict keys in favor of one side.

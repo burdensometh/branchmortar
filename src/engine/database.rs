@@ -2,7 +2,7 @@ use std::path::Path;
 use std::sync::{RwLock, RwLockReadGuard, RwLockWriteGuard};
 
 use crate::disk::{label, validate_root, DirectoryLock, Error, Kind, Result};
-use crate::graph::{Branch, BranchId, Revision, Root, Snapshot, View};
+use crate::graph::{Branch, BranchId, RetiredBranch, Revision, Root, Snapshot, Token, View};
 use crate::journal::{Event, FrameInfo, Journal, Replay};
 use crate::merge::{Decision, Plan, PlanRecord, Policy, Receipt, Status};
 use crate::tables::{
@@ -28,6 +28,7 @@ pub struct Stats {
     pub retained_rows: usize,
     pub branches: usize,
     pub snapshots: usize,
+    pub offline: usize,
     pub plans: usize,
     pub held_views: usize,
     pub wal: Replay,
@@ -119,6 +120,11 @@ impl Database {
         Ok(state.catalog.graph.snapshots().cloned().collect())
     }
 
+    pub fn offline(&self) -> Result<Vec<RetiredBranch>> {
+        let state = self.read_state()?;
+        Ok(state.catalog.graph.retired().cloned().collect())
+    }
+
     pub fn snapshot(&self, name: &str) -> Result<Snapshot> {
         Ok(self.read_state()?.catalog.graph.snapshot(name)?.clone())
     }
@@ -178,6 +184,65 @@ impl Database {
             },
             &self.gate,
         )
+    }
+
+    /// Take a branch offline: release its name while keeping its identity and last version
+    /// recoverable through the returned credential.
+    pub fn retire(&self, name: &str) -> Result<Token> {
+        let mut state = self.write_state()?;
+        let branch = state.catalog.graph.branch(name)?;
+        state.catalog.graph.check_retire(branch.id)?;
+        let id = branch.id;
+        state.commit(Event::Retire { branch: id }, &self.gate)?;
+        let retired = state
+            .catalog
+            .graph
+            .retired()
+            .find(|retired| retired.id == id)
+            .ok_or_else(|| Error::corrupt("retire did not leave an offline branch"))?;
+        Ok(retired.token)
+    }
+
+    /// Restore an offline identity under `target`, preserving its ID, view and frozen state.
+    /// When `target` is `None`, the identity's original name is reclaimed if it is free.
+    pub fn restore(&self, token: Token, target: Option<&str>) -> Result<Branch> {
+        let mut state = self.write_state()?;
+        let chosen = match target {
+            Some(name) => name.to_owned(),
+            None => state.catalog.graph.default_restore_name(token)?,
+        };
+        state.catalog.graph.check_restore(token, &chosen)?;
+        state.commit(
+            Event::Restore {
+                token: token.0,
+                name: chosen.clone(),
+            },
+            &self.gate,
+        )?;
+        Ok(state.catalog.graph.branch(&chosen)?.clone())
+    }
+
+    /// Permanently discard an offline identity, invalidating its credential. Compaction then
+    /// runs immediately so the purged branch's exclusive history leaves the sorted segments;
+    /// versions still reachable from another branch, snapshot or held view stay readable.
+    pub fn purge(&self, token: Token) -> Result<BranchId> {
+        let mut state = self.write_state()?;
+        state.catalog.graph.retired_branch(token)?;
+        let id = state.catalog.graph.retired_branch(token)?.id;
+        let purged = state.commit(Event::Purge { token: token.0 }, &self.gate)?;
+        if !state.poisoned {
+            let mut roots = state.catalog.graph.protected_views();
+            state.pins.extend_roots(&mut roots);
+            let State { store, history, .. } = &mut *state;
+            let result = store.compact(purged, history, &roots, |phase| {
+                self.gate.files(phase, purged)
+            });
+            if let Err(err) = &result {
+                state.record_failure(err);
+            }
+            result?;
+        }
+        Ok(id)
     }
 
     pub fn write(&self, name: &str, changes: Vec<Change>) -> Result<Revision> {
@@ -441,6 +506,7 @@ impl Database {
             retained_rows: state.history.row_count(),
             branches: state.catalog.graph.branches().count(),
             snapshots: state.catalog.graph.snapshots().count(),
+            offline: state.catalog.graph.retired_count(),
             plans: state.catalog.merges.list().count(),
             held_views: state.pins.len(),
             wal,

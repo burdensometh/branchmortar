@@ -19,6 +19,7 @@ pub fn stats(db: &Database) -> Result<Reply> {
         ("retained-rows", value.retained_rows.to_string()),
         ("branches", value.branches.to_string()),
         ("snapshots", value.snapshots.to_string()),
+        ("offline", value.offline.to_string()),
         ("plans", value.plans.to_string()),
         ("held", value.held_views.to_string()),
         ("wal-bytes", value.wal.valid_bytes.to_string()),
@@ -70,6 +71,26 @@ pub fn snapshots(db: &Database) -> Result<Reply> {
     let mut reply = Reply::ok("snapshots", [snapshots.len().to_string()]);
     for snapshot in snapshots {
         reply.row("snapshot", snapshot_fields(&snapshot))?;
+    }
+    Ok(reply)
+}
+
+pub fn offline(db: &Database) -> Result<Reply> {
+    let retired = db.offline()?;
+    let mut reply = Reply::ok("offline", [retired.len().to_string()]);
+    for branch in retired {
+        let layer = branch.view.head();
+        reply.row(
+            "offline-branch",
+            [
+                branch.name.clone(),
+                branch.id.to_string(),
+                branch.token.0.to_string(),
+                layer.through.to_string(),
+                optional_revision(branch.frozen_at),
+                branch.view.layers().len().to_string(),
+            ],
+        )?;
     }
     Ok(reply)
 }
@@ -281,6 +302,10 @@ pub fn help() -> Result<Reply> {
         "FREEZE BRANCH",
         "DROP-BRANCH BRANCH",
         "DROP-SNAPSHOT SNAPSHOT",
+        "OFFLINE BRANCH",
+        "OFFLINE",
+        "RESTORE TOKEN [BRANCH]",
+        "PURGE TOKEN",
         "PUT BRANCH KEY VALUE",
         "DELETE BRANCH KEY",
         "BEGIN BRANCH",

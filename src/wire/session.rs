@@ -72,8 +72,18 @@ impl<'a> Session<'a> {
             Command::Freeze(name) => Ok(seq("frozen", db.freeze(&name)?)),
             Command::DropBranch(name) => Ok(seq("dropped-branch", db.drop_branch(&name)?)),
             Command::DropSnapshot(name) => Ok(seq("dropped-snapshot", db.drop_snapshot(&name)?)),
+            Command::Retire(name) => {
+                let token = db.retire(&name)?;
+                Ok(Reply::ok("offlined", [name, token.0.to_string()]))
+            }
+            Command::Restore { token, name } => {
+                let branch = db.restore(crate::graph::Token(token), name.as_deref())?;
+                Ok(Reply::ok("restored", admin::branch_fields(&branch)))
+            }
+            Command::Purge(token) => Ok(seq("purged", db.purge(crate::graph::Token(token))?)),
             Command::Branches => admin::branches(db),
             Command::Snapshots => admin::snapshots(db),
+            Command::Offline => admin::offline(db),
             Command::View(subject) => {
                 let view = match self.point(subject)? {
                     ReadPoint::Root(root) => db.view(&root)?,

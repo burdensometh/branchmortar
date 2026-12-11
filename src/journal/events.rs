@@ -38,6 +38,16 @@ pub enum Event {
     Abort {
         request: String,
     },
+    Retire {
+        branch: BranchId,
+    },
+    Restore {
+        token: u64,
+        name: String,
+    },
+    Purge {
+        token: u64,
+    },
 }
 
 impl Event {
@@ -52,6 +62,9 @@ impl Event {
             Self::Prepare { .. } => "prepare",
             Self::Publish { .. } => "publish",
             Self::Abort { .. } => "abort",
+            Self::Retire { .. } => "retire",
+            Self::Restore { .. } => "restore",
+            Self::Purge { .. } => "purge",
         }
     }
 
@@ -103,6 +116,19 @@ impl Event {
                 encoder.u8(9);
                 encoder.string(request)?;
             }
+            Self::Retire { branch } => {
+                encoder.u8(10);
+                encoder.u64(*branch);
+            }
+            Self::Restore { token, name } => {
+                encoder.u8(11);
+                encoder.u64(*token);
+                encoder.string(name)?;
+            }
+            Self::Purge { token } => {
+                encoder.u8(12);
+                encoder.u64(*token);
+            }
         }
         Ok(())
     }
@@ -141,6 +167,16 @@ impl Event {
             }),
             9 => Ok(Self::Abort {
                 request: decode_label(decoder)?,
+            }),
+            10 => Ok(Self::Retire {
+                branch: decoder.u64()?,
+            }),
+            11 => Ok(Self::Restore {
+                token: decoder.u64()?,
+                name: decode_label(decoder)?,
+            }),
+            12 => Ok(Self::Purge {
+                token: decoder.u64()?,
             }),
             tag => Err(Error::corrupt(format!("unknown WAL event type {tag}"))),
         }

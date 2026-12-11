@@ -7,6 +7,10 @@ use super::{BranchId, Revision, View, MAX_DEPTH};
 pub const MAIN: &str = "main";
 const MAX_BRANCHES: usize = 4096;
 const MAX_SNAPSHOTS: usize = 8192;
+const MAX_RETIRED: usize = 8192;
+
+#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
+pub struct Token(pub u64);
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct Branch {
@@ -20,6 +24,21 @@ impl Branch {
     pub fn writable(&self) -> bool {
         self.frozen_at.is_none()
     }
+}
+
+/// A branch whose name was released while its identity and view stay reserved.
+///
+/// The original name is retained so the identity can be restored under it while it is still
+/// free, or under a fresh name if the original was reused. Its last version and frozen state
+/// travel with the identity.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct RetiredBranch {
+    pub id: BranchId,
+    pub name: String,
+    pub view: View,
+    pub token: Token,
+    pub frozen_at: Option<Revision>,
+    pub retired_at: Revision,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -54,6 +73,12 @@ pub struct Graph {
     branches: BTreeMap<BranchId, Branch>,
     names: BTreeMap<String, BranchId>,
     snapshots: BTreeMap<String, Snapshot>,
+    /// Offline branch identities ordered by ID. They keep their view and recovery token.
+    retired: BTreeMap<BranchId, RetiredBranch>,
+    /// Offline identities ordered by token, for recovery-credential lookup.
+    tokens: BTreeMap<Token, BranchId>,
+    /// Monotonic so a purged token can never resolve to a newer identity that reuses an ID.
+    next_token: u64,
 }
 
 impl Default for Graph {
@@ -68,6 +93,9 @@ impl Default for Graph {
             branches: BTreeMap::from([(main.id, main)]),
             names: BTreeMap::from([(MAIN.to_owned(), 0)]),
             snapshots: BTreeMap::new(),
+            retired: BTreeMap::new(),
+            tokens: BTreeMap::new(),
+            next_token: 0,
         }
     }
 }
@@ -108,6 +136,29 @@ impl Graph {
         self.snapshots.values()
     }
 
+    pub fn retired(&self) -> impl Iterator<Item = &RetiredBranch> {
+        self.retired.values()
+    }
+
+    pub fn retired_count(&self) -> usize {
+        self.retired.len()
+    }
+
+    pub fn retired_branch(&self, token: Token) -> Result<&RetiredBranch> {
+        let id = self
+            .tokens
+            .get(&token)
+            .ok_or_else(|| Error::missing("unknown or retired recovery token"))?;
+        self.retired
+            .get(id)
+            .ok_or_else(|| Error::corrupt("recovery token lost its retired branch"))
+    }
+
+    /// The original name a retired identity would reclaim when none is supplied.
+    pub fn default_restore_name(&self, token: Token) -> Result<String> {
+        Ok(self.retired_branch(token)?.name.clone())
+    }
+
     pub fn protected_views(&self) -> BTreeSet<View> {
         let mut views = BTreeSet::new();
         for branch in self.branches() {
@@ -115,6 +166,12 @@ impl Graph {
                 views.insert(base);
             }
             views.insert(branch.view.clone());
+        }
+        for retired in self.retired.values() {
+            if let Some(base) = retired.view.base() {
+                views.insert(base);
+            }
+            views.insert(retired.view.clone());
         }
         views.extend(self.snapshots().map(|snapshot| snapshot.view.clone()));
         views
@@ -205,7 +262,7 @@ impl Graph {
 
     pub fn require_non_main(&self, id: BranchId) -> Result<&Branch> {
         if id == 0 {
-            return Err(Error::invalid("main cannot be frozen or dropped"));
+            return Err(Error::invalid("main cannot be frozen, dropped or offlined"));
         }
         self.branch_by_id(id)
     }
@@ -229,6 +286,98 @@ impl Graph {
             .ok_or_else(|| Error::corrupt("drop lost its branch"))?;
         self.names.remove(&branch.name);
         Ok(())
+    }
+
+    /// Validate an offline transition without mutating the catalog.
+    pub fn check_retire(&self, id: BranchId) -> Result<()> {
+        self.require_non_main(id)?;
+        if self.retired.len() == MAX_RETIRED {
+            return Err(Error::limit("too many offline branches"));
+        }
+        Ok(())
+    }
+
+    /// Release a branch name while keeping the identity and view recoverable.
+    pub fn retire(&mut self, revision: Revision, id: BranchId) -> Result<Token> {
+        self.check_retire(id)?;
+        let branch = self
+            .branches
+            .remove(&id)
+            .ok_or_else(|| Error::corrupt("retire lost its branch"))?;
+        self.names.remove(&branch.name);
+        let token = Token(
+            self.next_token
+                .checked_add(1)
+                .ok_or_else(|| Error::limit("recovery tokens exhausted"))?,
+        );
+        self.next_token = token.0;
+        self.tokens.insert(token, id);
+        self.retired.insert(
+            id,
+            RetiredBranch {
+                id: branch.id,
+                name: branch.name,
+                view: branch.view,
+                token,
+                frozen_at: branch.frozen_at,
+                retired_at: revision,
+            },
+        );
+        Ok(token)
+    }
+
+    pub fn check_restore(&self, token: Token, target: &str) -> Result<()> {
+        let retired = self.retired_branch(token)?;
+        label(target)?;
+        if self.names.contains_key(target) {
+            return Err(Error::new(
+                Kind::Exists,
+                format!("branch {target} already exists"),
+            ));
+        }
+        if self.branches.len() == MAX_BRANCHES {
+            return Err(Error::limit("too many active branches"));
+        }
+        if retired.id == 0 {
+            return Err(Error::invalid("main cannot be restored"));
+        }
+        Ok(())
+    }
+
+    /// Reattach an offline identity under `target`, preserving its ID, view and frozen state.
+    pub fn restore(&mut self, token: Token, target: &str) -> Result<Branch> {
+        self.check_restore(token, target)?;
+        let id = self.retired_branch(token)?.id;
+        let retired = self
+            .retired
+            .remove(&id)
+            .ok_or_else(|| Error::corrupt("restore lost its offline branch"))?;
+        self.tokens.remove(&token);
+        let branch = Branch {
+            id: retired.id,
+            name: target.to_owned(),
+            view: retired.view,
+            frozen_at: retired.frozen_at,
+        };
+        self.branches.insert(retired.id, branch.clone());
+        self.names.insert(target.to_owned(), retired.id);
+        Ok(branch)
+    }
+
+    /// Permanently discard an offline identity and invalidate its recovery token.
+    /// Returns the branch ID whose exclusive history may now be reclaimed.
+    pub fn purge(&mut self, token: Token) -> Result<BranchId> {
+        let id = self
+            .tokens
+            .get(&token)
+            .copied()
+            .ok_or_else(|| Error::missing("unknown or retired recovery token"))?;
+        let _ = self
+            .retired
+            .remove(&id)
+            .ok_or_else(|| Error::corrupt("recovery token lost its offline branch"))?;
+        self.tokens.remove(&token);
+        Ok(id)
     }
 
     pub fn advance(&mut self, id: BranchId, revision: Revision) -> Result<()> {
