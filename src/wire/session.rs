@@ -124,9 +124,10 @@ impl<'a> Session<'a> {
                 source,
                 target,
                 policy,
-            } => Ok(admin::prepared(
-                &db.prepare(&request, &source, &target, policy)?,
-            )),
+                mode,
+            } => Ok(admin::prepared(&db.prepare_with_mode(
+                &request, &source, &target, policy, mode,
+            )?)),
             Command::Plan {
                 request,
                 after,
@@ -138,6 +139,13 @@ impl<'a> Session<'a> {
                 admin::receipt_fields(db.publish(&request)?),
             )),
             Command::Abort(request) => Ok(seq("aborted", db.abort(&request)?)),
+            Command::MergeProgress { source, target } => match (source, target) {
+                (Some(source), Some(target)) => admin::merge_progress(db, &source, &target),
+                (None, None) => admin::merge_progresses(db),
+                _ => Err(Error::invalid(
+                    "MERGE-PROGRESS takes either no arguments or SOURCE TARGET",
+                )),
+            },
             Command::Flush => Ok(Reply::ok("flushed", [db.flush()?.to_string()])),
             Command::Compact => Ok(Reply::ok("compacted", [db.compact()?.to_string()])),
             Command::Clean => admin::artifacts("cleaned", db.clean()?),

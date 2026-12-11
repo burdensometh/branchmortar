@@ -49,6 +49,18 @@ A branch merges into the parent identity from which it forked. `PREPARE request 
 
 `PUBLISH request` applies the captured source edits using the chosen policy. If the target advances, publication returns `stale` and the operator can prepare a new request. Later source writes do not change the prepared edits. The WAL record binds the selected writes and their terminal receipt. Empty and target-only merges still receive a terminal receipt, and a target with zero merged writes keeps its previous head. Retrying publication returns that same receipt even after a restart or newer writes. Review orphaned requests using `PLAN` or `PLANS`, and retire a prepared request with `ABORT`. Merge previews hold at most 512 changed keys and 20 MiB of key and value payload.
 
+### Repeated installments and merge progress
+
+A field branch often delivers its changes in several batches. For each ordered `(source, target)` pair the daemon keeps a merge checkpoint derived from the most recent **successfully published** request: the source view captured by that plan (the delta floor) and the target view immediately after its publication (the window baseline). The checkpoint is reconstructed from the WAL on open, so a restart continues from the last successful merge with no extra state file.
+
+The first `PREPARE` for a pair behaves exactly as above and diffs against the fork base. Once a publication has succeeded, later `PREPARE` calls with the same source and target names automatically build an **incremental** plan:
+
+- Only source keys with a real content change after the checkpoint source frontier are reported. A source rewrite to identical content is skipped. Keys already delivered by an earlier successful merge never reappear, even when main has since edited those same keys.
+- Each entry is decided over the window between the last success and now: equal new content on both sides is `equivalent`; a key the target did not change in the window is `apply` (the source edit wins); when source and target both changed the key in the window and the values differ, the entry is a real `conflict`, including update-versus-delete.
+- A publish that fails (`conflict`, `stale`, …) and an `ABORT`ed plan do not advance the checkpoint. A crash after the terminal publish frame is synchronized still counts as a success; retrying the request returns its receipt and the next preparation uses that checkpoint.
+
+`PREPARE` accepts an optional fifth field selecting the baseline: `auto` (the default — incremental after the first success, full fork base otherwise), `full` (always the original fork-base three-way plan) or `incremental` (force the checkpoint delta and error when the pair has no successful merge yet). The `PREPARE`/`PLAN` header carries the plan kind (`full` or `incremental`) and, for incremental plans, the origin request. `MERGE-PROGRESS SOURCE TARGET` (alias `MERGE-CURSOR`) reports one checkpoint, and `MERGE-PROGRESS` with no arguments lists every pair; each `cursor` row is `source target request publish-revision source-through target-through policy`.
+
 ## Files, maintenance and audit
 
 `journal.wal` carries checksummed, consecutively numbered records. Each mutation is synchronized before the daemon acknowledges it. Flush writes a L0 sorted table and publishes its descriptor in `MANIFEST`. Compaction reconciles reachable key versions, including ancestors, snapshots and held views, and writes one L1 table. Immutable sorted tables are checksummed and their filenames carry the level and catalog generation. A manifest edit is published after the table is durable. `CLEAN` removes inactive recognized table names. The WAL stays available for reconstructing branch metadata and auditing source versions.
@@ -72,6 +84,7 @@ BranchMortar serializes WAL publication and table maintenance under a writer loc
 cargo test --offline --locked --all-targets
 cargo build --offline --locked --release --bin branchmortar
 python3 -B scripts/smoke.py --binary target/release/branchmortar
+python3 -B scripts/merge_batches.py --binary target/release/branchmortar
 ```
 
-The smoke program launches one daemon and two editing connections, keeps a stable reader, flushes two tables, exercises a conflict, compacts and restarts the daemon. The built-in fault control is available for a disposable store. For example, `--fault publish-synced:exit` causes a deliberate process exit after the terminal frame is synchronized and before the publishing client receives its response. `POINT:pause` emits a boundary marker and waits for a supervisor to stop the test process.
+The smoke program launches one daemon and two editing connections, keeps a stable reader, flushes two tables, exercises a conflict, compacts and restarts the daemon. `tests/merge_batches.rs` and `scripts/merge_batches.py` cover repeated installments: checkpoint derivation and restart replay, stale old writes no longer reported as conflicts, genuine windowed two-sided conflicts, and failed or aborted plans not advancing progress. The built-in fault control is available for a disposable store. For example, `--fault publish-synced:exit` causes a deliberate process exit after the terminal frame is synchronized and before the publishing client receives its response. `POINT:pause` emits a boundary marker and waits for a supervisor to stop the test process.

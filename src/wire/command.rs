@@ -1,6 +1,6 @@
 use crate::disk::{Error, Result};
 use crate::graph::Root;
-use crate::merge::Policy;
+use crate::merge::{Policy, PrepareMode};
 use crate::tables::{check_key, Change, Range, MAX_KEY, MAX_VALUE};
 
 use super::protocol::parse_hex;
@@ -54,6 +54,7 @@ pub enum Command {
         source: String,
         target: String,
         policy: Policy,
+        mode: PrepareMode,
     },
     Plan {
         request: String,
@@ -66,6 +67,10 @@ pub enum Command {
     },
     Publish(String),
     Abort(String),
+    MergeProgress {
+        source: Option<String>,
+        target: Option<String>,
+    },
     Flush,
     Compact,
     Clean,
@@ -148,6 +153,14 @@ impl Command {
                 source: (*source).to_owned(),
                 target: (*target).to_owned(),
                 policy: Policy::parse(policy)?,
+                mode: PrepareMode::Auto,
+            },
+            ("PREPARE", [request, source, target, policy, mode]) => Self::Prepare {
+                request: (*request).to_owned(),
+                source: (*source).to_owned(),
+                target: (*target).to_owned(),
+                policy: Policy::parse(policy)?,
+                mode: PrepareMode::parse(mode)?,
             },
             ("PLAN", [request, after, limit]) => Self::Plan {
                 request: (*request).to_owned(),
@@ -160,6 +173,18 @@ impl Command {
             },
             ("PUBLISH", [request]) => Self::Publish((*request).to_owned()),
             ("ABORT", [request]) => Self::Abort((*request).to_owned()),
+            ("MERGE-PROGRESS", []) | ("MERGE-CURSOR", []) | ("PROGRESS", []) => {
+                Self::MergeProgress {
+                    source: None,
+                    target: None,
+                }
+            }
+            ("MERGE-PROGRESS", [source, target])
+            | ("MERGE-CURSOR", [source, target])
+            | ("PROGRESS", [source, target]) => Self::MergeProgress {
+                source: Some((*source).to_owned()),
+                target: Some((*target).to_owned()),
+            },
             ("FLUSH", []) => Self::Flush,
             ("COMPACT", []) => Self::Compact,
             ("CLEAN", []) => Self::Clean,

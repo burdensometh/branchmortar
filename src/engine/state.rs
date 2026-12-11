@@ -1,7 +1,7 @@
 use crate::disk::{Error, Kind, Result};
 use crate::graph::{BranchId, Graph, Revision};
 use crate::journal::{Event, Journal};
-use crate::merge::{Book, Decision, Receipt};
+use crate::merge::{Book, Decision, PlanKind, Receipt};
 use crate::tables::{Change, History, Stamp, Store};
 
 use super::fault::Gate;
@@ -49,23 +49,73 @@ impl Catalog {
                 let base = self.graph.merge_base(plan.source_id(), plan.target_id())?;
                 let source = self.graph.branch_by_id(plan.source_id())?;
                 let target = self.graph.branch_by_id(plan.target_id())?;
-                if base != plan.base || source.view != plan.source || target.view != plan.target {
+                if source.view != plan.source || target.view != plan.target {
                     return Err(Error::corrupt(
                         "prepared views differ from the recorded branch heads",
                     ));
                 }
-                if revision > persist_through && persist_through == 0 {
-                    let expected = crate::merge::Plan::prepare(
-                        history,
-                        plan.source.clone(),
-                        plan.target.clone(),
-                        plan.base.clone(),
-                        plan.policy,
-                    )?;
-                    if expected != plan {
-                        return Err(Error::corrupt(
-                            "prepared merge differs from visible key versions",
-                        ));
+                match plan.kind {
+                    PlanKind::Full => {
+                        if base != plan.base {
+                            return Err(Error::corrupt(
+                                "prepared base differs from the merge ancestor",
+                            ));
+                        }
+                        if revision > persist_through && persist_through == 0 {
+                            let expected = crate::merge::Plan::prepare(
+                                history,
+                                plan.source.clone(),
+                                plan.target.clone(),
+                                plan.base.clone(),
+                                plan.policy,
+                            )?;
+                            if expected != plan {
+                                return Err(Error::corrupt(
+                                    "prepared merge differs from visible key versions",
+                                ));
+                            }
+                        }
+                    }
+                    PlanKind::Incremental => {
+                        let origin = plan
+                            .since
+                            .clone()
+                            .ok_or_else(|| Error::corrupt("incremental plan lacks its origin request"))?;
+                        let source_anchor = plan.source_anchor.clone().ok_or_else(|| {
+                            Error::corrupt("incremental plan lacks its source anchor")
+                        })?;
+                        let cursor = self
+                            .merges
+                            .cursor(plan.source_id(), plan.target_id())
+                            .ok_or_else(|| {
+                                Error::corrupt(
+                                    "incremental prepare has no persisted successful merge",
+                                )
+                            })?;
+                        if cursor.request != origin
+                            || cursor.source_anchor != source_anchor
+                            || cursor.target_base != plan.base
+                        {
+                            return Err(Error::corrupt(
+                                "incremental anchors differ from the last successful merge",
+                            ));
+                        }
+                        if revision > persist_through && persist_through == 0 {
+                            let expected = crate::merge::Plan::prepare_incremental(
+                                history,
+                                plan.source.clone(),
+                                plan.target.clone(),
+                                source_anchor,
+                                plan.base.clone(),
+                                origin,
+                                plan.policy,
+                            )?;
+                            if expected != plan {
+                                return Err(Error::corrupt(
+                                    "incremental merge differs from visible key versions",
+                                ));
+                            }
+                        }
                     }
                 }
                 self.merges.add(revision, request, plan)?;

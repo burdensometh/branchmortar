@@ -1,7 +1,7 @@
 use crate::disk::{label, Result};
 use crate::engine::{Database, ReadPoint};
 use crate::graph::{Branch, Snapshot};
-use crate::merge::{PlanRecord, Receipt, Status};
+use crate::merge::{MergeCursor, PlanRecord, Receipt, Status};
 use crate::tables::{Artifact, Range, Stamp};
 
 use super::protocol::{hex, Reply};
@@ -82,7 +82,7 @@ pub fn receipt_fields(receipt: Receipt) -> [String; 3] {
     ]
 }
 
-fn plan_fields(record: &PlanRecord) -> [String; 11] {
+fn plan_fields(record: &PlanRecord) -> [String; 13] {
     let plan = &record.plan;
     let terminal = match record.status {
         Status::Prepared => None,
@@ -101,11 +101,59 @@ fn plan_fields(record: &PlanRecord) -> [String; 11] {
         plan.base.head().through.to_string(),
         plan.policy.as_str().to_owned(),
         plan.conflicts().to_string(),
+        plan.kind.as_str().to_owned(),
+        plan.since.clone().unwrap_or_else(|| "-".to_owned()),
     ]
 }
 
 pub fn prepared(record: &PlanRecord) -> Reply {
     Reply::ok("prepared", plan_fields(record))
+}
+
+fn cursor_fields(cursor: &MergeCursor, source_name: &str, target_name: &str) -> [String; 7] {
+    [
+        source_name.to_owned(),
+        target_name.to_owned(),
+        cursor.request.clone(),
+        cursor.publish_revision.to_string(),
+        cursor.source_through.to_string(),
+        cursor.target_through.to_string(),
+        cursor.policy.as_str().to_owned(),
+    ]
+}
+
+pub fn merge_progress(db: &Database, source: &str, target: &str) -> Result<Reply> {
+    label(source)?;
+    label(target)?;
+    let cursor = db.merge_cursor(source, target)?;
+    let mut reply = Reply::ok(
+        "merge-progress",
+        [if cursor.is_some() { "1".to_owned() } else { "0".to_owned() }],
+    );
+    if let Some(cursor) = cursor {
+        reply.row("cursor", cursor_fields(&cursor, source, target))?;
+    }
+    Ok(reply)
+}
+
+pub fn merge_progresses(db: &Database) -> Result<Reply> {
+    let cursors = db.merge_cursors()?;
+    let names = db
+        .branches()?
+        .into_iter()
+        .map(|branch| (branch.id, branch.name))
+        .collect::<std::collections::BTreeMap<_, _>>();
+    let mut reply = Reply::ok("merge-progress", [cursors.len().to_string()]);
+    for cursor in &cursors {
+        let source = names
+            .get(&cursor.source)
+            .map_or_else(|| cursor.source.to_string(), String::clone);
+        let target = names
+            .get(&cursor.target)
+            .map_or_else(|| cursor.target.to_string(), String::clone);
+        reply.row("cursor", cursor_fields(cursor, &source, &target))?;
+    }
+    Ok(reply)
 }
 
 pub fn plan(record: &PlanRecord, after: Option<Vec<u8>>, limit: usize) -> Result<Reply> {
@@ -289,11 +337,12 @@ pub fn help() -> Result<Reply> {
         "STAGED",
         "COMMIT",
         "DISCARD",
-        "PREPARE REQUEST SOURCE TARGET reject|source|target",
+        "PREPARE REQUEST SOURCE TARGET reject|source|target [auto|full|incremental]",
         "PLAN REQUEST AFTER LIMIT",
         "PLANS AFTER LIMIT",
         "PUBLISH REQUEST",
         "ABORT REQUEST",
+        "MERGE-PROGRESS [SOURCE TARGET]",
         "FLUSH",
         "COMPACT",
         "CLEAN",

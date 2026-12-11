@@ -4,7 +4,9 @@ use std::sync::{RwLock, RwLockReadGuard, RwLockWriteGuard};
 use crate::disk::{label, validate_root, DirectoryLock, Error, Kind, Result};
 use crate::graph::{Branch, BranchId, Revision, Root, Snapshot, View};
 use crate::journal::{Event, FrameInfo, Journal, Replay};
-use crate::merge::{Decision, Plan, PlanRecord, Policy, Receipt, Status};
+use crate::merge::{
+    Decision, MergeCursor, Plan, PlanRecord, Policy, PrepareMode, Receipt, Status,
+};
 use crate::tables::{
     check_batch, check_key, Artifact, Cell, Change, Page, Range, Store, StoreCheck, MAX_BATCH,
 };
@@ -270,13 +272,61 @@ impl Database {
         target: &str,
         policy: Policy,
     ) -> Result<PlanRecord> {
+        self.prepare_with_mode(request, source, target, policy, PrepareMode::Auto)
+    }
+
+    /// Explicitly prepare the next incremental installment for a pair that
+    /// already has a successful merge cursor.
+    pub fn prepare_incremental(
+        &self,
+        request: &str,
+        source: &str,
+        target: &str,
+        policy: Policy,
+    ) -> Result<PlanRecord> {
+        self.prepare_with_mode(request, source, target, policy, PrepareMode::Incremental)
+    }
+
+    /// Explicitly prepare a full three-way plan against the original fork base.
+    pub fn prepare_full(
+        &self,
+        request: &str,
+        source: &str,
+        target: &str,
+        policy: Policy,
+    ) -> Result<PlanRecord> {
+        self.prepare_with_mode(request, source, target, policy, PrepareMode::Full)
+    }
+
+    /// Prepare a merge with an explicit baseline strategy.
+    ///
+    /// [`PrepareMode::Auto`] (the default used by [`Database::prepare`]) makes
+    /// the second and later installments for a source/target pair incremental
+    /// once a previous publication succeeded. [`PrepareMode::Full`] always
+    /// diffs against the original fork base; [`PrepareMode::Incremental`]
+    /// forces the installment delta and errors when no successful merge yet
+    /// anchors the pair.
+    pub fn prepare_with_mode(
+        &self,
+        request: &str,
+        source: &str,
+        target: &str,
+        policy: Policy,
+        mode: PrepareMode,
+    ) -> Result<PlanRecord> {
         label(request)?;
         let mut state = self.write_state()?;
-        let source = state.catalog.graph.branch(source)?;
-        let target = state.catalog.graph.branch(target)?;
+        let (source_id, source_view) = {
+            let branch = state.catalog.graph.branch(source)?;
+            (branch.id, branch.view.clone())
+        };
+        let (target_id, target_view) = {
+            let branch = state.catalog.graph.branch(target)?;
+            (branch.id, branch.view.clone())
+        };
         if let Some(previous) = state.catalog.merges.find(request) {
-            if previous.plan.source_id() == source.id
-                && previous.plan.target_id() == target.id
+            if previous.plan.source_id() == source_id
+                && previous.plan.target_id() == target_id
                 && previous.plan.policy == policy
             {
                 return Ok(previous.clone());
@@ -286,14 +336,35 @@ impl Database {
                 "merge request belongs to different identities or policy",
             ));
         }
-        let base = state.catalog.graph.merge_base(source.id, target.id)?;
-        let plan = Plan::prepare(
-            &state.history,
-            source.view.clone(),
-            target.view.clone(),
-            base,
-            policy,
-        )?;
+        // Validate the direct-parent identity and writable target up front so
+        // an invalid plan never reaches the WAL. The returned view is the
+        // first-installment base.
+        let fork_base = state.catalog.graph.merge_base(source_id, target_id)?;
+        let cursor = state.catalog.merges.cursor(source_id, target_id);
+        let incremental = match mode {
+            PrepareMode::Auto => cursor.is_some(),
+            PrepareMode::Full => false,
+            PrepareMode::Incremental => true,
+        };
+        let plan = if incremental {
+            let cursor = cursor.ok_or_else(|| {
+                Error::new(
+                    Kind::Invalid,
+                    "no successful merge anchors this source/target pair; prepare the first installment against the fork base",
+                )
+            })?;
+            Plan::prepare_incremental(
+                &state.history,
+                source_view,
+                target_view,
+                cursor.source_anchor,
+                cursor.target_base,
+                cursor.request,
+                policy,
+            )?
+        } else {
+            Plan::prepare(&state.history, source_view, target_view, fork_base, policy)?
+        };
         state.catalog.merges.verify_new(request, &plan)?;
         state.commit(
             Event::Prepare {
@@ -303,6 +374,38 @@ impl Database {
             &self.gate,
         )?;
         Ok(state.catalog.merges.visit(request)?.clone())
+    }
+
+    /// Persisted last-successful merge checkpoint for a named pair, if any.
+    pub fn merge_cursor(&self, source: &str, target: &str) -> Result<Option<MergeCursor>> {
+        let state = self.read_state()?;
+        let source_id = state.catalog.graph.branch(source)?.id;
+        let target_id = state.catalog.graph.branch(target)?.id;
+        Ok(state.catalog.merges.cursor(source_id, target_id))
+    }
+
+    /// All persisted merge checkpoints, ordered by source then target ID.
+    pub fn merge_cursors(&self) -> Result<Vec<MergeCursor>> {
+        Ok(self.read_state()?.catalog.merges.cursors())
+    }
+
+    /// Alias for [`Database::merge_cursor`] using the protocol vocabulary.
+    pub fn merge_progress(&self, source: &str, target: &str) -> Result<Option<MergeCursor>> {
+        self.merge_cursor(source, target)
+    }
+
+    /// Checkpoint vocabulary alias for [`Database::merge_cursor`].
+    pub fn merge_checkpoint(
+        &self,
+        source: &str,
+        target: &str,
+    ) -> Result<Option<MergeCursor>> {
+        self.merge_cursor(source, target)
+    }
+
+    /// Checkpoint vocabulary alias for [`Database::merge_cursors`].
+    pub fn merge_checkpoints(&self) -> Result<Vec<MergeCursor>> {
+        self.merge_cursors()
     }
 
     pub fn publish(&self, request: &str) -> Result<Receipt> {
